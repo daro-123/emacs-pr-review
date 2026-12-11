@@ -24,14 +24,20 @@ From a buffer in the repository, run `M-x pr-review-list`. It starts with open P
 | `C-c n` / `C-c p` | Fetch the next or previous page of up to 100 PRs |
 | `g` | Refresh the current page (`gr` in Evil) |
 | `c` | Switch between Open and Closed (includes merged PRs) |
-| `f` | Filter by author (display name or GitHub login) or title; enter blank text to clear |
+| `f` | Filter by author, title, or `my-feedback`; select `clear` or enter blank text to clear |
 | `s` | Toggle newest/oldest first by PR creation date |
 
-The mode line shows the current page. Changing the sort order or switching between Open and Closed returns to page 1. The Author column shows the GitHub display name when available and the login otherwise. Filters match literal text, ignoring case, and apply only to the current page. You can keep paging even when the filter hides every row.
+The mode line shows the current page. Changing or clearing a filter, changing the sort order, or switching between Open and Closed returns to page 1. The Author column shows the GitHub display name when available and the login otherwise. Author (name or login) and title filters match literal text, ignoring case. Filtered pages contain up to 100 matches: the package fetches more GitHub batches as needed. Filters with few matches can take longer because they scan more PRs.
+
+Author searches run in the background. Matches appear batch by batch and can be opened immediately. The mode line shows **Searching author…** and the number of matches so far. Change pages once the search finishes, or choose a new filter or `clear` to replace it. If the search fails, the last complete list is restored.
+
+`my-feedback` shows open PRs where the signed-in `gh` account posted a conversation or review comment or requested changes, regardless of who opened the PR. An approval without a comment does not count. This looks at feedback history, not just the current review status. Selecting it from Closed switches to Open; switching to Closed clears it.
 
 `gh` resolves the GitHub repository from the clone. Opening a PR fetches missing commit objects without checking out a branch or changing your working tree. It prefers a matching SSH fetch remote, so your existing SSH key can be used. Otherwise Git fetches over HTTPS with `gh` available as a credential helper for that command only. Listing PRs still requires GitHub API authentication, even when fetching over SSH.
 
 The commit list and diff views show the PR's status: **Open**, **Closed**, or **Merged**. Open PRs also show **Approved** or **Changes requested** when any reviewer's latest approval or change request has that outcome; both labels can appear. Press `g` (`gr` in Evil) in the commit list or unified diff to refresh these indicators without changing the commits under review or discarding inline drafts. Reopen the PR to review newer commits.
+
+Both lists show a **Date** column in `YYYY-MM-DD` format: the PR creation date in UTC and each commit’s author date in its recorded time zone. The existing list order is unchanged.
 
 In the commit list:
 
@@ -51,7 +57,9 @@ To review a range without prompts, select commit rows and press `r`. In Evil, pr
 - **Unified (default):** See all changed files in a single patch. Emacs shows the current file’s repository-relative path in the echo area as you move. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
 - **Side by side:** Pick a changed file to see the before and after versions in Ediff. Use `n` / `p` in the Ediff control window to move between differences and `q` to return. Use unified view for binary files, submodules, renames, and permission-only changes.
 
-In a unified diff, press `C-c C-j` (`M-x pr-review-visit-change`) to open the current file on GitHub. From a hunk in a single-commit or whole-PR diff, it also jumps to the line at point. From a multi-commit range, it opens the file in the full **Files changed** view if the file appears there. `C-c C-o` still opens the PR overview.
+In a unified diff, press `C-c C-p` (`M-x pr-review-jump-to-file`) and type part of a filename or path. Select a match to unfold that file’s patch and jump to its first added or removed line in the current diff, without opening the working-tree file. For a patch with no changed lines, such as a pure rename, the jump stops at the file’s diff header. This works in Emacs and Evil.
+
+Press `C-c C-j` (`M-x pr-review-visit-change`) to open the current file on GitHub. From a hunk in a single-commit or whole-PR diff, it also jumps to the line at point. From a multi-commit range, it opens the file in the full **Files changed** view if the file appears there. `C-c C-o` still opens the PR overview.
 
 ### Evil keys
 
