@@ -16,6 +16,7 @@
 (require 'browse-url)
 (require 'cl-lib)
 (require 'diff-mode)
+(require 'dired)
 (require 'ediff)
 (require 'json)
 (require 'map)
@@ -25,6 +26,7 @@
 (require 'tabulated-list)
 (require 'text-property-search)
 (require 'url-parse)
+(require 'view)
 
 (defvar-local pr-review--url nil)
 (defvar-local pr-review--base nil)
@@ -34,6 +36,38 @@
 (defvar-local pr-review--whole-diff nil)
 (defvar-local pr-review--diff-commit nil)
 (defvar-local pr-review--side-by-side nil)
+
+(defconst pr-review--plain-text-modes
+  '(pr-review-list-mode pr-review-mode pr-review-history-mode
+    pr-review-diff-mode pr-review-history-diff-mode))
+(defvar-local pr-review--plain-text-display nil)
+
+(define-minor-mode pr-review-plain-text-mode
+  "Toggle plain-text display in the current review buffer.
+Keep the underlying review mode and its commands active."
+  :lighter " Plain"
+  (unless (apply #'derived-mode-p pr-review--plain-text-modes)
+    (setq pr-review-plain-text-mode nil)
+    (user-error "Open a PR list, commit list, or unified diff first"))
+  (cond
+   (pr-review-plain-text-mode
+    (unless pr-review--plain-text-display
+      (setq pr-review--plain-text-display
+            (list truncate-lines word-wrap truncate-partial-width-windows font-lock-mode))
+      (setq-local truncate-lines nil
+                  word-wrap t
+                  truncate-partial-width-windows nil)
+      (when font-lock-mode (font-lock-mode -1))))
+   (pr-review--plain-text-display
+    (pcase-let ((`(,truncate ,wrap ,partial ,highlight) pr-review--plain-text-display))
+      (setq-local truncate-lines truncate
+                  word-wrap wrap
+                  truncate-partial-width-windows partial)
+      (when highlight (font-lock-mode 1)))
+    (setq pr-review--plain-text-display nil)))
+  (when (derived-mode-p 'tabulated-list-mode)
+    (pr-review--init-table-layout)
+    (tabulated-list-print t)))
 
 (defun pr-review--api-error-details (body)
   "Extract GitHub API validation details from the response BODY, if present."
@@ -297,20 +331,57 @@
     (unless (or prs pr-review--list-process)
       (message "No %s pull requests%s" state
                (if field " matching the filter on this page" "")))
-    (mapcar (lambda (pr)
-              (let ((number (alist-get 'number pr)))
-                (list number (vector (format "#%d" number)
-                                     (cond ((equal (alist-get 'state pr) "MERGED") "Merged")
-                                           ((equal state "closed") "Closed")
-                                           ((eq t (alist-get 'isDraft pr)) "Draft")
-                                           (t "Open"))
-                                     (pr-review--author-name (alist-get 'author pr))
-                                     (if-let* ((created (alist-get 'createdAt pr)))
-                                         (substring created 0 10)
-                                       "")
-                                     (replace-regexp-in-string "[[:cntrl:]]+" " "
-                                                               (alist-get 'title pr))))))
-            prs)))
+    (pr-review--fit-author-column
+     (mapcar (lambda (pr)
+               (let ((number (alist-get 'number pr)))
+                 (list number (vector (format "#%d" number)
+                                      (cond ((equal (alist-get 'state pr) "MERGED") "Merged")
+                                            ((equal state "closed") "Closed")
+                                            ((eq t (alist-get 'isDraft pr)) "Draft")
+                                            (t "Open"))
+                                      (pr-review--author-name (alist-get 'author pr))
+                                      (if-let* ((created (alist-get 'createdAt pr)))
+                                          (substring created 0 10)
+                                        "")
+                                      (replace-regexp-in-string "[[:cntrl:]]+" " "
+                                                                (alist-get 'title pr))))))
+             prs))))
+
+(defun pr-review--print-table-row (id columns)
+  ;; Use ordinary spaces so padding scales with the text, not the frame font.
+  (let ((start (point))
+        (inhibit-read-only t))
+    (if pr-review-plain-text-mode
+        (progn
+          (insert (mapconcat #'identity (seq-remove #'string-empty-p columns) "  ") "\n")
+          (add-text-properties start (point) `(tabulated-list-id ,id tabulated-list-entry ,columns)))
+      (tabulated-list-print-entry id columns)
+      (while (< start (point))
+        (let ((end (next-single-property-change start 'display nil (point))))
+          (when (eq (car-safe (get-text-property start 'display)) 'space)
+            (remove-list-of-text-properties start end '(display)))
+          (setq start end))))))
+
+(defun pr-review--init-table-layout ()
+  "Use text-sized padding in the table rows and header."
+  (setq tabulated-list-printer #'pr-review--print-table-row
+        header-line-format
+        (unless pr-review-plain-text-mode
+          (list "" 'header-line-indent
+                (concat (make-string (max 0 tabulated-list-padding) ?\s)
+                        (mapconcat (pcase-lambda (`(,name ,width ,_))
+                                     (concat name (make-string (max 0 (- width (length name))) ?\s)))
+                                   tabulated-list-format " "))))))
+
+(defun pr-review--fit-author-column (rows)
+  "Fit the Author column to ROWS, up to 18 columns, and return ROWS."
+  (let ((width (length "Author")))
+    (dolist (row rows)
+      (setq width (max width (string-width (aref (cadr row) 2)))))
+    (setq tabulated-list-format (copy-sequence tabulated-list-format))
+    (aset tabulated-list-format 2 (list "Author" (min 18 width) nil)))
+  (pr-review--init-table-layout)
+  rows)
 
 (defvar-keymap pr-review-list-mode-map
   :parent tabulated-list-mode-map
@@ -326,11 +397,11 @@
 
 (define-derived-mode pr-review-list-mode tabulated-list-mode "PR List"
   "Browse open and closed GitHub pull requests for the current clone."
-  (setq tabulated-list-format [("PR" 8 nil) ("Status" 8 nil) ("Author" 24 nil)
+  (setq tabulated-list-format [("PR" 8 nil) ("Status" 8 nil) ("Author" 6 nil)
                                ("Date" 10 nil) ("Title" 0 nil)]
         tabulated-list-entries #'pr-review--list-entries)
   (add-hook 'tabulated-list-revert-hook #'pr-review--list-refresh nil t)
-  (tabulated-list-init-header))
+  (pr-review--init-table-layout))
 
 (defun pr-review-list-next-page ()
   "Fetch the next page of up to 100 PRs."
@@ -442,14 +513,24 @@
       (when (or (pr-review--missing-p base) (pr-review--missing-p head))
         (user-error "PR revisions unavailable; try reopening the PR")))))
 
+(defun pr-review--commit-rows (&rest args)
+  "Return tabulated commit rows for Git log ARGS."
+  (mapcar (lambda (line)
+            (pcase-let ((`(,oid ,date ,author ,subject) (split-string line "\0")))
+              (list oid (vector (substring oid 0 12) date author subject))))
+          (split-string (apply #'pr-review--git
+                               "--literal-pathspecs" "log" "--no-notes" "--no-show-signature"
+                               "--no-color" "--format=%H%x00%as%x00%an%x00%s" args)
+                        "\n" t)))
+
 (defun pr-review--commits (base head)
   "Return tabulated rows for commits reachable from HEAD but not BASE."
-  (mapcar (lambda (line)
-            (pcase-let ((`(,oid ,date ,subject) (split-string line "\0")))
-              (list oid (vector (substring oid 0 12) date subject))))
-          (split-string (pr-review--git "log" "--no-notes" "--no-show-signature"
-                                        "--topo-order" "--reverse" "--format=%H%x00%as%x00%s"
-                                        (concat base ".." head) "--") "\n" t)))
+  (pr-review--commit-rows "--topo-order" "--reverse" (concat base ".." head) "--"))
+
+(defun pr-review--set-commit-columns (&optional rows)
+  "Set up commit columns, fitting the Author column to ROWS."
+  (setq tabulated-list-format [("Commit" 12 nil) ("Date" 10 nil) ("Author" 6 nil) ("Subject" 0 nil)])
+  (pr-review--fit-author-column rows))
 
 (defvar-keymap pr-review-mode-map
   :parent tabulated-list-mode-map
@@ -465,8 +546,7 @@
 
 (define-derived-mode pr-review-mode tabulated-list-mode "PR Review"
   "Browse a GitHub PR's commits and compare revisions."
-  (setq tabulated-list-format [("Commit" 12 nil) ("Date" 10 nil) ("Subject" 0 nil)])
-  (tabulated-list-init-header))
+  (pr-review--set-commit-columns))
 
 (defun pr-review--metadata (url)
   (pcase-let ((`(,host ,repo ,number) (pr-review--url-parts url)))
@@ -578,6 +658,86 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
              ((cdr urls) (completing-read "Pull request for this line: " urls nil t))
              (t (car urls)))))))
 
+(defvar-local pr-review--history-path nil)
+
+(defvar-keymap pr-review-history-mode-map
+  :parent tabulated-list-mode-map
+  "n" #'next-line
+  "p" #'previous-line
+  "RET" #'pr-review-history-commit
+  "q" #'quit-window)
+
+(keymap-set pr-review-history-mode-map "r" #'pr-review-range)
+
+(define-derived-mode pr-review-history-mode tabulated-list-mode "Git History"
+  "Browse commits that changed a local Git path."
+  (pr-review--set-commit-columns))
+
+;;;###autoload
+(defun pr-review-dired-history ()
+  "List commits affecting the Dired entry at point, starting at HEAD.
+A directory includes all paths beneath it.  Use the current path only,
+without following it across renames.  Press RET to see a commit's patch."
+  (interactive nil dired-mode)
+  (unless (derived-mode-p 'dired-mode)
+    (user-error "Run this command in Dired"))
+  (let* ((file (dired-get-filename))
+         (directory (and (not (file-symlink-p file)) (file-directory-p file)))
+         (default-directory (if directory (file-name-as-directory file)
+                              (file-name-directory file)))
+         (root (pr-review--root))
+         (path (file-relative-name
+                (concat (file-truename default-directory)
+                        (unless directory (file-name-nondirectory file)))
+                root))
+         (default-directory root)
+         (rows (pr-review--commit-rows "--topo-order" "--full-history" "--simplify-merges"
+                                       "--no-follow" "HEAD" "--" path)))
+    (unless rows (user-error "No committed changes for %s" file))
+    (let ((buffer (get-buffer-create (format "*Git History: %s*" file))))
+      (with-current-buffer buffer
+        (pr-review-history-mode)
+        (setq default-directory root
+              pr-review--history-path path
+              tabulated-list-entries rows)
+        (pr-review--set-commit-columns rows)
+        (tabulated-list-print))
+      (pop-to-buffer buffer))))
+
+(defvar-keymap pr-review--history-view-mode-map
+  :parent view-mode-map
+  "\\" #'pr-review-plain-text-mode)
+
+(define-derived-mode pr-review-history-diff-mode diff-mode "Git History Diff"
+  "Read the unified patch for a local commit."
+  (push (cons 'view-mode pr-review--history-view-mode-map)
+        minor-mode-overriding-map-alist)
+  (view-mode 1))
+
+(defun pr-review--history-patch (command &rest args)
+  "Show the path-limited patch for Git COMMAND and ARGS."
+  (let ((root default-directory)
+        (patch (apply #'pr-review--git "--literal-pathspecs" command "--patch"
+                      "--no-color" "--no-ext-diff" "--no-textconv" "--no-relative"
+                      (append args (list "--" pr-review--history-path)))))
+    (if (string-empty-p patch)
+        (message "No changes to %s between these revisions" pr-review--history-path)
+      (let ((buffer (get-buffer-create (concat (buffer-name) " diff"))))
+        (with-current-buffer buffer
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (insert patch))
+          (setq default-directory root)
+          (pr-review-history-diff-mode)
+          (goto-char (point-min)))
+        (pop-to-buffer buffer)))))
+
+(defun pr-review-history-commit ()
+  "Show the selected commit's patch for the history path."
+  (interactive nil pr-review-history-mode)
+  (let ((oid (or (tabulated-list-get-id) (user-error "No commit on this row"))))
+    (pr-review--history-patch "show" "-m" "--format=medium" "--no-notes" "--no-show-signature" oid)))
+
 (defun pr-review--open (url)
   "Open the PR at URL with `default-directory' set to the repository root."
   (let* ((root default-directory)
@@ -614,6 +774,7 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
                 pr-review--side-by-side side-by-side
                 tabulated-list-entries commits
                 mode-line-process (list (format " #%d: %s" number (alist-get 'title pr))))
+          (pr-review--set-commit-columns commits)
           (tabulated-list-print t)))
       (pop-to-buffer buffer))))
 
@@ -700,14 +861,19 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
 
 (defun pr-review-range ()
   "Review an inclusive range of commits.
-Use the first and last rows in the active region, or prompt for both commits."
-  (interactive nil pr-review-mode)
+Use the endpoints of the active region, or prompt for both commits.
+In Dired history, limit the diff to the original file or directory."
+  (interactive nil pr-review-mode pr-review-history-mode)
   (unless tabulated-list-entries (user-error "No commits to select"))
   (let ((selected (and (use-region-p) (< (region-beginning) (region-end))))
+        (history (derived-mode-p 'pr-review-history-mode))
         first last)
     (if selected
-        (setq first (tabulated-list-get-id (region-beginning))
-              last (tabulated-list-get-id (1- (region-end))))
+        (progn
+          (setq first (tabulated-list-get-id (region-beginning))
+                last (tabulated-list-get-id (1- (region-end))))
+          ;; Dired history lists descendants before their ancestors.
+          (when history (cl-rotatef first last)))
       (let ((choices (mapcar (lambda (row)
                                (cons (mapconcat #'identity (cadr row) " ") (car row)))
                              tabulated-list-entries)))
@@ -717,7 +883,11 @@ Use the first and last rows in the active region, or prompt for both commits."
     (unless (eq 0 (process-file "git" nil nil nil "merge-base" "--is-ancestor" first last))
       (user-error "The first commit must be an ancestor of the last"))
     (when selected (deactivate-mark))
-    (pr-review--compare (concat first "^1") last)))
+    (if history
+        (let* ((parent (cadr (split-string (pr-review--git "rev-list" "--parents" "-n" "1" first))))
+               (old (or parent (string-trim (pr-review--git "hash-object" "-t" "tree" "--stdin")))))
+          (pr-review--history-patch "diff" old last))
+      (pr-review--compare (concat first "^1") last))))
 
 (defun pr-review-all ()
   "Review the whole PR from the merge base to the PR head."
@@ -1012,9 +1182,14 @@ If the file has no changed lines, jump to its diff header instead."
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
 
+(dolist (mode pr-review--plain-text-modes)
+  (keymap-set (symbol-value (intern (format "%s-map" mode))) "\\" #'pr-review-plain-text-mode))
+
 (with-eval-after-load 'evil
-  (dolist (mode '(pr-review-list-mode pr-review-mode pr-review-diff-mode))
-    (evil-set-initial-state mode 'normal))
+  (dolist (mode pr-review--plain-text-modes)
+    (evil-set-initial-state mode 'normal)
+    (evil-define-key* '(normal motion) (symbol-value (intern (format "%s-map" mode)))
+      "\\" #'pr-review-plain-text-mode))
   (evil-define-key* '(normal motion) pr-review-list-mode-map
     (kbd "RET") #'pr-review-list-open
     (kbd "C-c n") #'pr-review-list-next-page
@@ -1033,6 +1208,11 @@ If the file has no changed lines, jump to its diff header instead."
     "S" #'pr-review-submit
     "q" #'quit-window)
   (evil-define-key* 'visual pr-review-mode-map "r" #'pr-review-range)
+  (evil-define-key* '(normal motion) pr-review-history-mode-map
+    (kbd "RET") #'pr-review-history-commit
+    "r" #'pr-review-range
+    "q" #'quit-window)
+  (evil-define-key* 'visual pr-review-history-mode-map "r" #'pr-review-range)
   (evil-define-key* '(normal motion) pr-review-diff-mode-map
     "gr" #'pr-review-refresh
     "]c" #'pr-review-next-change

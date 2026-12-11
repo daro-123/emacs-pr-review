@@ -19,6 +19,12 @@ In a file from a local Git clone, put the cursor on a line and run `M-x pr-revie
 
 Uncommitted lines (including unsaved edits) have no PR. The command reports when GitHub has no PR association for the commit; it doesn’t search open PRs for proposed edits to the same line.
 
+## Show commit changes from Dired
+
+In Dired, put point on a file or directory and run `M-x pr-review-dired-history`. The commit list shows the hash, date, author, and subject for commits reachable from `HEAD` that affected that path. A directory includes all files beneath it. Press `RET` on a commit to see only its changes for the selected path, then `q` to go back to the list. Press `q` again to return to Dired. The history doesn’t follow renames or show uncommitted changes, and no GitHub connection is needed.
+
+To compare a range in Dired history, select rows and press `r` (`M-x pr-review-range`). In Evil, use `V` to select rows, then press `r`. Without a selection, choose the older commit first and the newer commit second. Both endpoints are included, and the diff stays limited to the original file or directory. The older commit must be an ancestor of the newer one.
+
 ## Review a PR
 
 From a buffer in the repository, run `M-x pr-review-list`. It starts with open PRs, including drafts, newest first. If you already know the PR number, run `M-x pr-review` to open it directly.
@@ -43,7 +49,7 @@ Author searches run in the background. Matches appear batch by batch and can be 
 
 The commit list and diff views show the PR's status: **Open**, **Closed**, or **Merged**. Open PRs also show **Approved** or **Changes requested** when any reviewer's latest approval or change request has that outcome; both labels can appear. Press `g` (`gr` in Evil) in the commit list or unified diff to refresh these indicators without changing the commits under review or discarding inline drafts. Reopen the PR to review newer commits.
 
-Both lists show a **Date** column in `YYYY-MM-DD` format: the PR creation date in UTC and each commit’s author date in its recorded time zone. The existing list order is unchanged.
+Both lists show a **Date** column in `YYYY-MM-DD` format: the PR creation date in UTC and each commit’s author date in its recorded time zone. The commit list also shows the Git **Author** name. The existing list order is unchanged.
 
 In the commit list:
 
@@ -66,6 +72,10 @@ To review a range without prompts, select commit rows and press `r`. In Evil, pr
 In a unified diff, press `C-c C-p` (`M-x pr-review-jump-to-file`) and type part of a filename or path. Select a match to unfold that file’s patch and jump to its first added or removed line in the current diff, without opening the working-tree file. For a patch with no changed lines, such as a pure rename, the jump stops at the file’s diff header. This works in Emacs and Evil.
 
 Press `C-c C-j` (`M-x pr-review-visit-change`) to open the current file on GitHub. From a hunk in a single-commit or whole-PR diff, it also jumps to the line at point. From a multi-commit range, it opens the file in the full **Files changed** view if the file appears there. `C-c C-o` still opens the PR overview.
+
+### Plain-text view
+
+Press `\` (`M-x pr-review-plain-text-mode`) in the PR list, either commit list, or a unified diff to toggle plain text for that buffer. Lists show full fields without column padding, and diffs drop syntax coloring. Long lines wrap, and review commands such as `RET` and inline comments still work. Press `\` again to restore the normal view. This also works in Evil Normal state; Ediff keeps its own display.
 
 ### Evil keys
 
