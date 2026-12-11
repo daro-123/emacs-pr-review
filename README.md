@@ -25,6 +25,10 @@ In Dired, put point on a file or directory and run `M-x pr-review-dired-history`
 
 To compare a range in Dired history, select rows and press `r` (`M-x pr-review-range`). In Evil, use `V` to select rows, then press `r`. Without a selection, choose the older commit first and the newer commit second. Both endpoints are included, and the diff stays limited to the original file or directory. The older commit must be an ancestor of the newer one.
 
+In the history list or its unified diff, `C-c C-o` uses `gh` to look up the PR for the selected commit, or the newest commit in a displayed range. If GitHub reports several PRs, choose one; if it reports none, no browser page opens.
+
+In a Dired history diff, `C-c C-j` opens the file at point on GitHub, even if the commit has no associated PR. It opens the commit page for one commit or the comparison for a range. The commits must be available on GitHub. A multi-commit range starting at the root commit has no parent to compare against, so its diff is only available locally.
+
 ## Review a PR
 
 From a buffer in the repository, run `M-x pr-review-list`. It starts with open PRs, including drafts, newest first. If you already know the PR number, run `M-x pr-review` to open it directly.
@@ -32,7 +36,8 @@ From a buffer in the repository, run `M-x pr-review-list`. It starts with open P
 | Key | Action |
 | --- | --- |
 | `n` / `p` | Move to the next or previous PR |
-| `RET` | Open the selected PR |
+| `RET` | Open the selected PR in Emacs |
+| `C-c C-o` | Open the selected PR on GitHub |
 | `C-c n` / `C-c p` | Fetch the next or previous page of up to 100 PRs |
 | `g` | Refresh the current page (`gr` in Evil) |
 | `c` | Switch between Open and Closed (includes merged PRs) |
@@ -62,7 +67,7 @@ In the commit list:
 | `a` | Compare the PR head against the merge base |
 | `v` | Toggle the view for the next comparison |
 | `S` | Submit a GitHub review |
-| `C-c C-o` | Open the PR on GitHub (also available in the unified diff) |
+| `C-c C-o` | Open the PR overview on GitHub |
 
 To review a range without prompts, select commit rows and press `r`. In Evil, press `V`, extend the selection with `j` or `k`, then press `r`. A range compares the top commit's first parent to the bottom commit (both rows are included). The first commit must be an ancestor of the last; any changes merged between those snapshots are included.
 
@@ -71,7 +76,9 @@ To review a range without prompts, select commit rows and press `r`. In Evil, pr
 
 In a unified diff, press `C-c C-p` (`M-x pr-review-jump-to-file`) and type part of a filename or path. Select a match to unfold that file’s patch and jump to its first added or removed line in the current diff, without opening the working-tree file. For a patch with no changed lines, such as a pure rename, the jump stops at the file’s diff header. This works in Emacs and Evil.
 
-Press `C-c C-j` (`M-x pr-review-visit-change`) to open the current file on GitHub. From a hunk in a single-commit or whole-PR diff, it also jumps to the line at point. From a multi-commit range, it opens the file in the full **Files changed** view if the file appears there. `C-c C-o` still opens the PR overview.
+Press `C-c C-o` (`M-x pr-review-visit`) in a unified PR diff to open the PR overview on GitHub, whether you’re viewing one commit, a range, or the whole PR.
+
+Press `C-c C-j` (`M-x pr-review-visit-change`) in a unified diff to open the file at point on GitHub. From a hunk in a single-commit or whole-PR diff it also targets the line at point, except in a Dired merge patch where the local changes can be shown against several parents. A multi-commit range opens at the file header in the exact comparison: the first selected commit’s parent through the last selected commit.
 
 ### Plain-text view
 

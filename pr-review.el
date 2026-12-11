@@ -34,7 +34,8 @@
 (defvar-local pr-review--status nil)
 (defvar-local pr-review--drafts nil) ; A cell shared by the PR's commit list and diffs.
 (defvar-local pr-review--whole-diff nil)
-(defvar-local pr-review--diff-commit nil)
+(defvar-local pr-review--diff-commit nil) ; Single PR commit or newest Dired history commit.
+(defvar-local pr-review--diff-range nil) ; (Base revision . Head commit); nil base for a root range.
 (defvar-local pr-review--side-by-side nil)
 
 (defconst pr-review--plain-text-modes
@@ -388,6 +389,7 @@ Keep the underlying review mode and its commands active."
   "n" #'next-line
   "p" #'previous-line
   "RET" #'pr-review-list-open
+  "C-c C-o" #'pr-review-visit
   "g" #'pr-review-refresh
   "C-c n" #'pr-review-list-next-page
   "C-c p" #'pr-review-list-previous-page
@@ -647,16 +649,19 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
                 (delete-file contents))))))
     (when (string-match-p "\\`0+\\'" commit)
       (user-error "This line has uncommitted changes"))
-    (pcase-let* ((`(,host ,owner ,repo) (pr-review--list-repository))
-                 (urls (delete-dups
-                        (split-string
-                         (pr-review--run "gh" "api" "--hostname" host "--paginate"
-                                         (format "repos/%s/%s/commits/%s/pulls" owner repo commit)
-                                         "--jq" ".[].html_url")))))
-      (pr-review--open
-       (cond ((null urls) (user-error "GitHub found no PR for commit %s" commit))
-             ((cdr urls) (completing-read "Pull request for this line: " urls nil t))
-             (t (car urls)))))))
+    (pr-review--open (pr-review--pr-for-commit commit))))
+
+(defun pr-review--pr-for-commit (commit)
+  "Return a GitHub PR URL for COMMIT, prompting when there is more than one."
+  (pcase-let* ((`(,host ,owner ,repo) (pr-review--list-repository))
+               (urls (delete-dups
+                      (split-string
+                       (pr-review--run "gh" "api" "--hostname" host "--paginate"
+                                       (format "repos/%s/%s/commits/%s/pulls" owner repo commit)
+                                       "--jq" ".[].html_url")))))
+    (cond ((null urls) (user-error "GitHub found no PR for commit %s" commit))
+          ((cdr urls) (completing-read "Pull request for this commit: " urls nil t))
+          (t (car urls)))))
 
 (defvar-local pr-review--history-path nil)
 
@@ -665,6 +670,7 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
   "n" #'next-line
   "p" #'previous-line
   "RET" #'pr-review-history-commit
+  "C-c C-o" #'pr-review-visit
   "q" #'quit-window)
 
 (keymap-set pr-review-history-mode-map "r" #'pr-review-range)
@@ -704,22 +710,37 @@ without following it across renames.  Press RET to see a commit's patch."
         (tabulated-list-print))
       (pop-to-buffer buffer))))
 
+(defvar-keymap pr-review-history-diff-mode-map
+  :parent diff-mode-map
+  "C-c C-o" #'pr-review-visit)
+
+(keymap-set pr-review-history-diff-mode-map "C-c C-j" #'pr-review-visit-change)
+
 (defvar-keymap pr-review--history-view-mode-map
   :parent view-mode-map
   "\\" #'pr-review-plain-text-mode)
 
 (define-derived-mode pr-review-history-diff-mode diff-mode "Git History Diff"
-  "Read the unified patch for a local commit."
+  "Read the unified patch for local commit history."
+  (pr-review--annotate-diff-paths)
   (push (cons 'view-mode pr-review--history-view-mode-map)
         minor-mode-overriding-map-alist)
   (view-mode 1))
 
-(defun pr-review--history-patch (command &rest args)
-  "Show the path-limited patch for Git COMMAND and ARGS."
-  (let ((root default-directory)
-        (patch (apply #'pr-review--git "--literal-pathspecs" command "--patch"
-                      "--no-color" "--no-ext-diff" "--no-textconv" "--no-relative"
-                      (append args (list "--" pr-review--history-path)))))
+(defun pr-review--history-patch (commit &optional first)
+  "Show the path-limited patch for COMMIT or the inclusive range FIRST to COMMIT."
+  (let* ((root default-directory)
+         (parent (when first
+                   (cadr (split-string (pr-review--git "rev-list" "--parents" "-n" "1" first)))))
+         (args (if first
+                   (list (or parent (string-trim (pr-review--git "hash-object" "-t" "tree" "--stdin")))
+                         commit)
+                 (list "-m" "--format=medium" "--no-notes" "--no-show-signature" commit)))
+         (patch (apply #'pr-review--git "-c" "core.quotePath=false" "--literal-pathspecs"
+                       (if first "diff" "show") "--patch"
+                       "--no-color" "--no-ext-diff" "--no-textconv" "--no-relative"
+                       "--src-prefix=a/" "--dst-prefix=b/"
+                       (append args (list "--" pr-review--history-path)))))
     (if (string-empty-p patch)
         (message "No changes to %s between these revisions" pr-review--history-path)
       (let ((buffer (get-buffer-create (concat (buffer-name) " diff"))))
@@ -729,6 +750,9 @@ without following it across renames.  Press RET to see a commit's patch."
             (insert patch))
           (setq default-directory root)
           (pr-review-history-diff-mode)
+          (setq pr-review--diff-commit commit
+                pr-review--diff-range (when (and first (not (equal first commit)))
+                                        (cons parent commit)))
           (goto-char (point-min)))
         (pop-to-buffer buffer)))))
 
@@ -736,7 +760,7 @@ without following it across renames.  Press RET to see a commit's patch."
   "Show the selected commit's patch for the history path."
   (interactive nil pr-review-history-mode)
   (let ((oid (or (tabulated-list-get-id) (user-error "No commit on this row"))))
-    (pr-review--history-patch "show" "-m" "--format=medium" "--no-notes" "--no-show-signature" oid)))
+    (pr-review--history-patch oid)))
 
 (defun pr-review--open (url)
   "Open the PR at URL with `default-directory' set to the repository root."
@@ -779,26 +803,55 @@ without following it across renames.  Press RET to see a commit's patch."
       (pop-to-buffer buffer))))
 
 (defun pr-review-visit ()
-  "Open the current GitHub pull request in a browser."
-  (interactive nil pr-review-mode pr-review-diff-mode)
-  (unless pr-review--url (user-error "Open a pull request first"))
-  (pr-review--url-parts pr-review--url)
-  (browse-url pr-review--url))
+  "Open the GitHub pull request overview in a browser.
+In Dired history, look up the PR for the selected commit or the newest
+commit in the displayed range."
+  (interactive nil pr-review-list-mode pr-review-mode pr-review-diff-mode
+               pr-review-history-mode pr-review-history-diff-mode)
+  (let ((url
+         (cond
+          ((derived-mode-p 'pr-review-list-mode)
+           (pcase-let ((`(,host ,owner ,repo) pr-review--list-repo)
+                       (number (or (tabulated-list-get-id) (user-error "No pull request on this row"))))
+             (format "https://%s/%s/%s/pull/%d" host owner repo number)))
+          ((derived-mode-p 'pr-review-history-mode 'pr-review-history-diff-mode)
+           (pr-review--pr-for-commit
+            (or (tabulated-list-get-id) pr-review--diff-commit (user-error "No commit to visit"))))
+          ((derived-mode-p 'pr-review-mode 'pr-review-diff-mode)
+           (or pr-review--url (user-error "Open a pull request first")))
+          (t (user-error "Open a PR list, commit list, or unified diff first")))))
+    (pr-review--url-parts url)
+    (browse-url url)))
+
+(defun pr-review--compare-url-path (range)
+  (pcase-let ((`(,old . ,new) range))
+    (unless old (user-error "GitHub cannot compare a range starting at the root commit"))
+    ;; Two dots compare snapshots directly, as the local patch does.
+    (format "/compare/%s..%s"
+            (string-trim (pr-review--git "rev-parse" "--verify" (concat old "^{commit}"))) new)))
 
 (defun pr-review-visit-change ()
-  "Open the diff file at point on GitHub, jumping to its line when possible."
-  (interactive nil pr-review-diff-mode)
-  (unless pr-review--url (user-error "Open a pull request diff first"))
-  (pr-review--url-parts pr-review--url)
-  (let* ((path (or (pr-review--diff-path-at-point)
-                   (user-error "Move to a file in the PR diff")))
-         (anchor (when (or pr-review--whole-diff pr-review--diff-commit)
-                   (pr-review--line-anchor)))
-         (page (if pr-review--diff-commit
-                   (concat "/commits/" pr-review--diff-commit)
-                 "/files")))
-    ;; shortcut: ranges link to the file in the full PR, not to a range-specific line.
-    (browse-url (concat pr-review--url page "#diff-"
+  "Open the file at point in the corresponding GitHub diff.
+Jump to the line when possible.  Ranges open at the file header."
+  (interactive nil pr-review-diff-mode pr-review-history-diff-mode)
+  (let* ((history (derived-mode-p 'pr-review-history-diff-mode))
+         (path (or (pr-review--diff-path-at-point)
+                   (user-error "Move to a file in a unified review diff")))
+         (page (cond (pr-review--diff-range (pr-review--compare-url-path pr-review--diff-range))
+                     (pr-review--diff-commit
+                      (concat (if history "/commit/" "/commits/") pr-review--diff-commit))
+                     (history (user-error "Open a commit diff from Dired history first"))
+                     (t "/files")))
+         (base (if history
+                   (apply #'format "https://%s/%s/%s" (pr-review--list-repository))
+                 (pcase-let ((`(,host ,repo ,_) (pr-review--url-parts pr-review--url)))
+                   (if pr-review--diff-range (format "https://%s/%s" host repo) pr-review--url))))
+         (anchor (unless pr-review--diff-range (pr-review--line-anchor))))
+    ;; A local Dired merge patch can include hunks against multiple parents.
+    (when (and history anchor
+               (cddr (split-string (pr-review--git "rev-list" "--parents" "-n" "1" pr-review--diff-commit))))
+      (setq anchor nil))
+    (browse-url (concat base page "#diff-"
                         (secure-hash 'sha256 (encode-coding-string path 'utf-8-unix))
                         (when anchor
                           (format "%s%d" (if (equal (nth 1 anchor) "LEFT") "L" "R")
@@ -884,9 +937,7 @@ In Dired history, limit the diff to the original file or directory."
       (user-error "The first commit must be an ancestor of the last"))
     (when selected (deactivate-mark))
     (if history
-        (let* ((parent (cadr (split-string (pr-review--git "rev-list" "--parents" "-n" "1" first))))
-               (old (or parent (string-trim (pr-review--git "hash-object" "-t" "tree" "--stdin")))))
-          (pr-review--history-patch "diff" old last))
+        (pr-review--history-patch last first)
       (pr-review--compare (concat first "^1") last))))
 
 (defun pr-review-all ()
@@ -1064,15 +1115,16 @@ If the file has no changed lines, jump to its diff header instead."
     (let ((end (point))
           (case-fold-search nil))
       (with-silent-modifications
-        (while (re-search-backward "^diff --git " nil t)
+        (while (re-search-backward "^\\(?:diff --git \\|commit [[:xdigit:]]\\)" nil t)
           (let ((start (point))
-                ;; Match both paths together: Git leaves spaces unquoted.
-                (path (if (looking-at "diff --git \\(\"?\\)a/\\(.+\\) \\1b/\\2$")
-                          (concat (match-string-no-properties 1)
-                                  (match-string-no-properties 2))
-                        (save-excursion
-                          (when (re-search-forward "^\\(?:rename\\|copy\\) to \\(.+\\)$" end t)
-                            (match-string-no-properties 1))))))
+                (path (when (looking-at "diff --git ")
+                        ;; Match both paths together: Git leaves spaces unquoted.
+                        (if (looking-at "diff --git \\(\"?\\)a/\\(.+\\) \\1b/\\2$")
+                            (concat (match-string-no-properties 1)
+                                    (match-string-no-properties 2))
+                          (save-excursion
+                            (when (re-search-forward "^\\(?:rename\\|copy\\) to \\(.+\\)$" end t)
+                              (match-string-no-properties 1)))))))
             (when path
               (put-text-property start end 'pr-review-path path))
             (setq end start)))))))
@@ -1124,7 +1176,9 @@ If the file has no changed lines, jump to its diff header instead."
                     pr-review--drafts drafts
                     pr-review--whole-diff whole-pr
                     pr-review--diff-commit (when (and (not whole-pr) (equal old (concat new "^1")))
-                                             new))
+                                             new)
+                    pr-review--diff-range (unless (or whole-pr pr-review--diff-commit)
+                                            (cons old new)))
               (goto-char (point-min))))
           (pop-to-buffer buffer))))))
 

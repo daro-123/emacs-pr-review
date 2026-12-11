@@ -164,9 +164,65 @@
               ;; The older endpoint is the root commit; its additions must be included.
               (should (string-search "+original\n+first\n" (buffer-string)))
               (should-not (string-search "delete.txt" (buffer-string)))
+              (search-forward "+first")
+              (should (string-match-p "root commit"
+                                      (cadr (should-error (pr-review-visit-change) :type 'user-error))))
               (call-interactively (key-binding (kbd "q")))
-              (should (eq (current-buffer) history-buffer))))
+              (should (eq (current-buffer) history-buffer)))
+            (goto-char (point-min))
+            (let ((url "https://git.example.com/team/repo/pull/42") looked-up visited)
+              (cl-letf (((symbol-function 'browse-url) (lambda (target &rest _) (push target visited)))
+                        ((symbol-function 'pr-review--pr-for-commit)
+                         (lambda (commit) (push commit looked-up) url)))
+                (forward-line 1)
+                (call-interactively (key-binding (kbd "C-c C-o")))
+                (with-current-buffer diff-buffer
+                  (call-interactively (key-binding (kbd "C-c C-o"))))
+                (pr-review-history-commit)
+                (call-interactively (key-binding (kbd "C-c C-o")))
+                (should (equal looked-up (list fork first fork)))
+                (should (equal visited (list url url url))))))
         (mapc #'kill-buffer (delq nil (list diff-buffer history-buffer dired-buffer)))))))
+
+(ert-deftest pr-review-visits-a-file-in-dired-commit-and-range-diffs ()
+  (pr-review-test--with-history
+    (pr-review--git "checkout" "-q" "--detach" first)
+    (let ((path "é file.txt"))
+      (write-region "start\n" nil path)
+      (let ((older (pr-review-test--commit "Add file")))
+        (write-region "end\n" nil path t)
+        (let ((newer (pr-review-test--commit "Change file"))
+              (dired-buffer (dired-noselect repo)) history-buffer diff-buffer visited
+              (url "https://git.example.com/team/repo")
+              (anchor (concat "#diff-" (secure-hash 'sha256 (encode-coding-string path 'utf-8-unix)))))
+          (unwind-protect
+              (save-window-excursion
+                (switch-to-buffer dired-buffer)
+                (should (dired-goto-file (expand-file-name path)))
+                (pr-review-dired-history)
+                (setq history-buffer (current-buffer))
+                (cl-letf (((symbol-function 'browse-url) (lambda (target &rest _) (setq visited target)))
+                          ((symbol-function 'pr-review--list-repository)
+                           (lambda () '("git.example.com" "team" "repo"))))
+                  (pr-review-history-commit)
+                  (setq diff-buffer (current-buffer))
+                  (should-error (pr-review-visit-change) :type 'user-error) ; Commit message, not a file.
+                  (search-forward "diff --git ")
+                  (call-interactively (key-binding (kbd "C-c C-j")))
+                  (should (equal visited (concat url "/commit/" newer anchor)))
+                  (search-forward "+end")
+                  (call-interactively (key-binding (kbd "C-c C-j")))
+                  (should (equal visited (concat url "/commit/" newer anchor "R2")))
+                  (with-current-buffer history-buffer
+                    (goto-char (point-min))
+                    (should (equal (tabulated-list-get-id (line-beginning-position 2)) older))
+                    (let ((transient-mark-mode t))
+                      (push-mark (point-max) t t)
+                      (pr-review-range)))
+                  (search-forward "+end")
+                  (call-interactively (key-binding (kbd "C-c C-j")))
+                  (should (equal visited (concat url "/compare/" first ".." newer anchor)))))
+            (mapc #'kill-buffer (delq nil (list diff-buffer history-buffer dired-buffer)))))))))
 
 (ert-deftest pr-review-commit-columns-align-with-compact-authors ()
   (dolist (mode '(pr-review-mode pr-review-history-mode))
@@ -434,6 +490,25 @@
           (when (get-buffer buffer) (kill-buffer buffer)))
         (delete-directory clone t)))))
 
+(ert-deftest pr-review-visits-the-pr-list-row-in-the-displayed-repository ()
+  (with-temp-buffer
+    (pr-review-list-mode)
+    (setq pr-review--list-repo '("github.example.com" "example" "project")
+          pr-review--list-prs '(((number . 42) (title . "First"))
+                                ((number . 43) (title . "Second"))))
+    (tabulated-list-print)
+    (goto-char (point-min))
+    (forward-line 1)
+    (pr-review-plain-text-mode 1)
+    (let (visited)
+      (cl-letf (((symbol-function 'browse-url) (lambda (target &rest _) (setq visited target)))
+                ((symbol-function 'pr-review--list-repository)
+                 (lambda () (ert-fail "Visiting a PR row must use the displayed repository"))))
+        (call-interactively (key-binding (kbd "C-c C-o")))
+        (should (equal visited "https://github.example.com/example/project/pull/43"))
+        (goto-char (point-max))
+        (should-error (pr-review-visit) :type 'user-error)))))
+
 (ert-deftest pr-review-opens-github-file-and-line-at-point ()
   (pr-review-test--with-history
     (save-window-excursion
@@ -449,7 +524,12 @@
               (url pr-review--url) visited)
           (unwind-protect
               (cl-letf (((symbol-function 'browse-url) (lambda (target &rest _) (setq visited target))))
+                (call-interactively (key-binding (kbd "C-c C-o")))
+                (should (equal visited url))
                 (pr-review-commit)
+                (setq visited nil)
+                (call-interactively (key-binding (kbd "C-c C-o")))
+                (should (equal visited url))
                 (search-forward "+first")
                 (call-interactively (key-binding (kbd "C-c C-j")))
                 (should (equal visited (concat url "/commits/" first
@@ -461,10 +541,16 @@
                 (search-forward "+second")
                 (pr-review-visit-change)
                 (should (equal visited (concat url "/files#diff-9c6ad1ba759f808a95698e4664a19d34d4775a86d36bf57b6f3c09bf012ea191R1")))
-                (with-current-buffer source (pr-review--compare fork head))
+                (with-current-buffer source
+                  (let ((transient-mark-mode t))
+                    (push-mark (point-max) t t)
+                    (pr-review-range)))
+                (call-interactively (key-binding (kbd "C-c C-o")))
+                (should (equal visited url))
                 (search-forward "+first")
                 (pr-review-visit-change)
-                (should (equal visited (concat url "/files#diff-" (secure-hash 'sha256 "file.txt"))))
+                (should (equal visited (concat "https://github.com/example/project/compare/"
+                                               fork ".." head "#diff-" (secure-hash 'sha256 "file.txt"))))
                 (goto-char (point-max))
                 (should-error (pr-review-visit-change) :type 'user-error))
             (when (get-buffer diff) (kill-buffer diff))))))))
@@ -1128,6 +1214,7 @@
                     ("j" . evil-next-line) ("k" . evil-previous-line)
                     ("gg" . evil-goto-first-line) ("gr" . pr-review-refresh)
                     ("RET" . pr-review-list-open) ("q" . quit-window)
+                    ("C-c C-o" . pr-review-visit)
                     ("C-c n" . pr-review-list-next-page) ("C-c p" . pr-review-list-previous-page)
                     ("c" . pr-review-list-toggle-state) ("f" . pr-review-list-filter)
                     ("s" . pr-review-list-toggle-sort))
@@ -1140,7 +1227,8 @@
                     ("S" . pr-review-submit) ("q" . quit-window))
                    (pr-review-history-mode
                     ("j" . evil-next-line) ("k" . evil-previous-line)
-                    ("RET" . pr-review-history-commit) ("r" . pr-review-range) ("q" . quit-window))
+                    ("RET" . pr-review-history-commit) ("r" . pr-review-range) ("q" . quit-window)
+                    ("C-c C-o" . pr-review-visit))
                    (pr-review-diff-mode
                     ("]c" . pr-review-next-change) ("[c" . pr-review-previous-change)
                     ("gr" . pr-review-refresh)
@@ -1150,7 +1238,9 @@
                     ("C-c C-j" . pr-review-visit-change)
                     ("C-c C-o" . pr-review-visit)
                     ("S" . pr-review-submit) ("q" . quit-window))
-                   (pr-review-history-diff-mode)))
+                   (pr-review-history-diff-mode
+                    ("C-c C-o" . pr-review-visit)
+                    ("C-c C-j" . pr-review-visit-change))))
     (with-temp-buffer
       (funcall (car entry))
       (evil-local-mode 1)
