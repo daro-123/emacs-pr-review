@@ -7,8 +7,9 @@
 ;;; Commentary:
 
 ;; Run M-x pr-review-list from a GitHub clone, or M-x pr-review if you
-;; know the PR number.  Review one commit, a range, or the whole PR in
-;; Diff mode or in side-by-side Ediff.
+;; know the PR number.  In a source file, run M-x pr-review-at-point
+;; to look up the PR for the current line.  Review one commit, a range,
+;; or the whole PR in Diff mode or in side-by-side Ediff.
 
 ;;; Code:
 
@@ -533,12 +534,54 @@ In a PR review, keep the commit snapshots and inline drafts intact."
   (interactive (list (read-number "Pull request number: ")))
   (unless (and (integerp number) (> number 0))
     (user-error "Enter a positive PR number"))
-  (let* ((root (pr-review--root))
-         (default-directory root)
+  (let* ((default-directory (pr-review--root))
          (view (json-parse-string
                 (pr-review--run "gh" "pr" "view" (number-to-string number) "--json" "url")
-                :object-type 'alist))
-         (url (alist-get 'url view))
+                :object-type 'alist)))
+    (pr-review--open (alist-get 'url view))))
+
+;;;###autoload
+(defun pr-review-at-point ()
+  "Open the GitHub PR associated with the commit that last changed this line.
+Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
+  (interactive)
+  (unless buffer-file-name (user-error "Visit a file in a local Git clone first"))
+  (let* ((default-directory (file-name-directory buffer-file-name))
+         (default-directory (pr-review--root))
+         (path (file-relative-name buffer-file-name))
+         (commit
+          (save-restriction
+            (widen)
+            (when (= (line-beginning-position) (point-max))
+              (user-error "No file line at point"))
+            (let ((range (format "%d,+1" (line-number-at-pos)))
+                  (contents (make-temp-file "pr-review-blame-")))
+              (unwind-protect
+                  (progn
+                    (write-region nil nil contents nil 'silent)
+                    (let ((blame (pr-review--git "blame" "--porcelain" "--contents" contents
+                                                 "-L" range "--" path)))
+                      (unless (string-match "\\`\\([[:xdigit:]]+\\) " blame)
+                        (user-error "Git did not identify a commit for this line"))
+                      (match-string 1 blame)))
+                (delete-file contents))))))
+    (when (string-match-p "\\`0+\\'" commit)
+      (user-error "This line has uncommitted changes"))
+    (pcase-let* ((`(,host ,owner ,repo) (pr-review--list-repository))
+                 (urls (delete-dups
+                        (split-string
+                         (pr-review--run "gh" "api" "--hostname" host "--paginate"
+                                         (format "repos/%s/%s/commits/%s/pulls" owner repo commit)
+                                         "--jq" ".[].html_url")))))
+      (pr-review--open
+       (cond ((null urls) (user-error "GitHub found no PR for commit %s" commit))
+             ((cdr urls) (completing-read "Pull request for this line: " urls nil t))
+             (t (car urls)))))))
+
+(defun pr-review--open (url)
+  "Open the PR at URL with `default-directory' set to the repository root."
+  (let* ((root default-directory)
+         (number (string-to-number (nth 2 (pr-review--url-parts url))))
          (pr (pr-review--metadata url))
          (base-ref (alist-get 'base pr))
          (base (alist-get 'sha base-ref))

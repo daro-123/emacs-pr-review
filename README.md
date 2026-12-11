@@ -13,6 +13,12 @@ Install `pr-review.el` with `M-x package-install-file`, or add it to your init f
 (require 'pr-review)
 ```
 
+## Find the PR for a source line
+
+In a file from a local Git clone, put the cursor on a line and run `M-x pr-review-at-point`. It uses Git blame to find the commit that last changed the line, then opens its GitHub PR in Emacs. If GitHub reports several PRs, pick one from the prompt.
+
+Uncommitted lines (including unsaved edits) have no PR. The command reports when GitHub has no PR association for the commit; it doesn’t search open PRs for proposed edits to the same line.
+
 ## Review a PR
 
 From a buffer in the repository, run `M-x pr-review-list`. It starts with open PRs, including drafts, newest first. If you already know the PR number, run `M-x pr-review` to open it directly.
