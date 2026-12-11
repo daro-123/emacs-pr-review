@@ -32,6 +32,7 @@
 (defvar-local pr-review--base nil)
 (defvar-local pr-review--head nil)
 (defvar-local pr-review--status nil)
+(defvar-local pr-review--review-process nil)
 (defvar-local pr-review--drafts nil) ; A cell shared by the PR's commit list and diffs.
 (defvar-local pr-review--whole-diff nil)
 (defvar-local pr-review--diff-commit nil) ; Single PR commit or newest Dired history commit.
@@ -463,10 +464,15 @@ Keep the underlying review mode and its commands active."
       (tabulated-list-revert))
     (pop-to-buffer buffer)))
 
+(defun pr-review--list-row-url ()
+  (pcase-let ((`(,host ,owner ,repo) pr-review--list-repo)
+              (number (or (tabulated-list-get-id) (user-error "No pull request on this row"))))
+    (format "https://%s/%s/%s/pull/%d" host owner repo number)))
+
 (defun pr-review-list-open ()
   "Open the PR on the current row."
   (interactive nil pr-review-list-mode)
-  (pr-review (or (tabulated-list-get-id) (user-error "No pull request on this row"))))
+  (pr-review--open (pr-review--list-row-url)))
 
 (defun pr-review--missing-p (oid)
   (not (eq 0 (process-file "git" nil nil nil "cat-file" "-e"
@@ -548,6 +554,8 @@ Keep the underlying review mode and its commands active."
 
 (define-derived-mode pr-review-mode tabulated-list-mode "PR Review"
   "Browse a GitHub PR's commits and compare revisions."
+  (add-hook 'kill-buffer-hook #'pr-review--cancel-reviews nil t)
+  (add-hook 'change-major-mode-hook #'pr-review--cancel-reviews nil t)
   (pr-review--set-commit-columns))
 
 (defun pr-review--metadata (url)
@@ -557,13 +565,11 @@ Keep the underlying review mode and its commands active."
      (pr-review--run "gh" "api" (format "repos/%s/pulls/%s" repo number) "--hostname" host)
      :object-type 'alist)))
 
-(defun pr-review--review-labels (url)
+(defun pr-review--review-args (url)
   (pcase-let* ((`(,host ,path ,number) (pr-review--url-parts url))
-               (`(,owner ,repo) (split-string path "/"))
-               (states (split-string
-                        (pr-review--run
-                         "gh" "api" "graphql" "--hostname" host "--paginate"
-                         "-f" "query=query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+              (`(,owner ,repo) (split-string path "/")))
+    (list "api" "graphql" "--hostname" host "--paginate"
+          "-f" "query=query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       latestOpinionatedReviews(first: 100, after: $endCursor) {
@@ -573,21 +579,70 @@ Keep the underlying review mode and its commands active."
     }
   }
 }"
-                         "-f" (concat "owner=" owner) "-f" (concat "repo=" repo)
-                         "-F" (concat "number=" number)
-                         "--jq" ".data.repository.pullRequest.latestOpinionatedReviews.nodes[].state"))))
-    (delq nil (list (when (member "APPROVED" states) "Approved")
-                    (when (member "CHANGES_REQUESTED" states) "Changes requested")))))
+          "-f" (concat "owner=" owner) "-f" (concat "repo=" repo)
+          "-F" (concat "number=" number)
+          "--jq" ".data.repository.pullRequest.latestOpinionatedReviews.nodes[].state")))
 
-(defun pr-review--status-label (pr url)
+(defun pr-review--open-status (output)
+  (if (null output)
+      "Open · Reviews unavailable"
+    (let ((states (split-string output "[\r\n]+" t)))
+      (string-join (delq nil (list "Open"
+                                  (when (member "APPROVED" states) "Approved")
+                                  (when (member "CHANGES_REQUESTED" states) "Changes requested")))
+                   " · "))))
+
+(defun pr-review--status-label (pr)
   (cond ((eq t (alist-get 'merged pr)) "Merged")
         ((equal (alist-get 'state pr) "closed") "Closed")
-        ((equal (alist-get 'state pr) "open")
-         (let ((labels (condition-case nil
-                           (pr-review--review-labels url)
-                         (user-error '("Reviews unavailable")))))
-           (string-join (cons "Open" labels) " · ")))
+        ((equal (alist-get 'state pr) "open") "Open")
         (t "Unknown")))
+
+(defun pr-review--set-status (url status)
+  (dolist (buffer (buffer-list))
+    (when (buffer-live-p buffer) ; Cancelling a lookup can kill its output buffer.
+      (with-current-buffer buffer
+        (when (and (equal pr-review--url url)
+                   (derived-mode-p 'pr-review-mode 'pr-review-diff-mode))
+          (pr-review--cancel-reviews)
+          (setq pr-review--status status)
+          (if (derived-mode-p 'pr-review-diff-mode)
+              (setq header-line-format (pr-review--status-header))
+            (setq mode-name (format "PR Review [%s]" status)))
+          (force-mode-line-update))))))
+
+(defun pr-review--cancel-reviews ()
+  (when pr-review--review-process
+    (let ((process pr-review--review-process))
+      (setq pr-review--review-process nil)
+      (delete-process process))))
+
+(defun pr-review--load-reviews (url)
+  "Load review labels for URL without delaying display of the commits."
+  (let ((origin (current-buffer))
+        (output (generate-new-buffer " *pr-review labels*")))
+    (condition-case nil
+        (setq pr-review--review-process
+              (make-process
+               :name "pr-review-labels" :command (cons "gh" (pr-review--review-args url))
+               :buffer output :connection-type 'pipe :noquery t
+               :sentinel
+               (lambda (process _event)
+                 (when (memq (process-status process) '(exit signal failed))
+                   (unwind-protect
+                       (when (buffer-live-p origin)
+                         (with-current-buffer origin
+                           (when (eq process pr-review--review-process)
+                             (setq pr-review--review-process nil)
+                             (pr-review--set-status
+                              url (pr-review--open-status
+                                   (when (and (eq (process-status process) 'exit)
+                                              (zerop (process-exit-status process)))
+                                     (with-current-buffer output (buffer-string))))))))
+                     (kill-buffer output))))))
+      (file-error
+       (kill-buffer output)
+       (pr-review--set-status url (pr-review--open-status nil))))))
 
 (defun pr-review-refresh ()
   "Refetch the current list page or update the current PR's status.
@@ -598,16 +653,12 @@ In a PR review, keep the commit snapshots and inline drafts intact."
     (unless (and (derived-mode-p 'pr-review-mode 'pr-review-diff-mode) pr-review--url)
       (user-error "Open a pull request or PR list first"))
     (let* ((url pr-review--url)
-           (status (pr-review--status-label (pr-review--metadata url) url)))
-      (dolist (buffer (buffer-list))
-        (with-current-buffer buffer
-          (when (and (equal pr-review--url url)
-                     (derived-mode-p 'pr-review-mode 'pr-review-diff-mode))
-            (setq pr-review--status status)
-            (if (derived-mode-p 'pr-review-diff-mode)
-                (setq header-line-format (pr-review--status-header))
-              (setq mode-name (format "PR Review [%s]" status)))
-            (force-mode-line-update))))
+           (status (pr-review--status-label (pr-review--metadata url))))
+      (when (equal status "Open")
+        (setq status (pr-review--open-status
+                      (ignore-error user-error
+                        (apply #'pr-review--run "gh" (pr-review--review-args url))))))
+      (pr-review--set-status url status)
       (message "PR status: %s" status))))
 
 ;;;###autoload
@@ -776,7 +827,7 @@ without following it across renames.  Press RET to see a commit's patch."
     (pr-review--fetch url number (alist-get 'ref base-ref) base head)
     (let ((merge-base (string-trim (pr-review--git "merge-base" base head)))
           (commits (pr-review--commits base head))
-          (status (pr-review--status-label pr url))
+          (status (pr-review--status-label pr))
           (buffer (get-buffer-create (format "*PR Review: %s*" url))))
       (with-current-buffer buffer
         (let ((side-by-side pr-review--side-by-side)
@@ -799,7 +850,9 @@ without following it across renames.  Press RET to see a commit's patch."
                 tabulated-list-entries commits
                 mode-line-process (list (format " #%d: %s" number (alist-get 'title pr))))
           (pr-review--set-commit-columns commits)
-          (tabulated-list-print t)))
+          (tabulated-list-print t)
+          (when (equal status "Open")
+            (pr-review--load-reviews url))))
       (pop-to-buffer buffer))))
 
 (defun pr-review-visit ()
@@ -811,9 +864,7 @@ commit in the displayed range."
   (let ((url
          (cond
           ((derived-mode-p 'pr-review-list-mode)
-           (pcase-let ((`(,host ,owner ,repo) pr-review--list-repo)
-                       (number (or (tabulated-list-get-id) (user-error "No pull request on this row"))))
-             (format "https://%s/%s/%s/pull/%d" host owner repo number)))
+           (pr-review--list-row-url))
           ((derived-mode-p 'pr-review-history-mode 'pr-review-history-diff-mode)
            (pr-review--pr-for-commit
             (or (tabulated-list-get-id) pr-review--diff-commit (user-error "No commit to visit"))))
