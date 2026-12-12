@@ -76,12 +76,14 @@
 (defvar-local pr-review--drafts nil) ; A cell shared by the PR's commit list and diffs.
 (defvar-local pr-review--whole-diff nil)
 (defvar-local pr-review--diff-commit nil) ; Single PR commit or newest Dired history commit.
+(defvar-local pr-review--diff-files nil)
 (defvar-local pr-review--diff-range nil) ; (Base revision . Head commit); nil base for a root range.
 (defvar-local pr-review--side-by-side nil)
 
 (defconst pr-review--plain-text-modes
-  '(pr-review-list-mode pr-review-mode pr-review-history-mode
-    pr-review-diff-mode pr-review-history-diff-mode))
+  '(pr-review-list-mode pr-review-mode pr-review-history-mode pr-review-branch-mode
+    pr-review-diff-mode pr-review-history-diff-mode
+    pr-review-changes-mode pr-review-local-diff-mode))
 (defvar-local pr-review--plain-text-display nil)
 
 (define-minor-mode pr-review-plain-text-mode
@@ -108,7 +110,9 @@ Keep the underlying review mode and its commands active."
       (when highlight (font-lock-mode 1)))
     (setq pr-review--plain-text-display nil)))
   (when (derived-mode-p 'tabulated-list-mode)
-    (pr-review--init-table-layout)
+    (if (derived-mode-p 'pr-review-changes-mode)
+        (if pr-review-plain-text-mode (setq header-line-format nil) (tabulated-list-init-header))
+      (pr-review--init-table-layout))
     (tabulated-list-print t))
   (when (derived-mode-p 'pr-review-diff-mode)
     (pr-review--display-drafts)))
@@ -151,12 +155,13 @@ Keep the underlying review mode and its commands active."
 (defun pr-review--git (&rest args)
   (apply #'pr-review--run "git" args))
 
-(defun pr-review--async-command (name command callback &optional as-buffer)
+(defun pr-review--async-command (name command callback &optional as-buffer also-success)
   "Run COMMAND asynchronously and pass CALLBACK a result plist.
 The plist has :success, :output and :diagnostic.  Return the process,
 or nil when it cannot start.  CALLBACK runs immediately with :success
 nil when the process cannot be started.  With AS-BUFFER, successful
-:output is a buffer valid only during CALLBACK instead of a string."
+:output is a buffer valid only during CALLBACK instead of a string.
+ALSO-SUCCESS is an additional successful exit code besides zero."
   (let ((stdout (generate-new-buffer " *pr-review stdout*"))
         (stderr (generate-new-buffer " *pr-review stderr*"))
         failure
@@ -172,7 +177,9 @@ nil when the process cannot be started.  With AS-BUFFER, successful
                    (when (memq status '(exit signal failed killed))
                      (unwind-protect
                          (when (memq status '(exit signal failed))
-                           (let ((success (and (eq status 'exit) (zerop (process-exit-status proc)))))
+                           (let ((success (and (eq status 'exit)
+                                               (or (zerop (process-exit-status proc))
+                                                   (eq (process-exit-status proc) also-success)))))
                              (funcall callback
                                       (list :success success
                                             :output (if (and success as-buffer) stdout
@@ -208,12 +215,17 @@ nil when the process cannot be started.  With AS-BUFFER, successful
   (when-let* ((job pr-review--job))
     (setq pr-review--job nil)
     (pr-review--update-loading)
-    (when (process-live-p job) (delete-process job))))
+    ;; Let Git finish writing the index even if the list buffer is killed.
+    (when (and (process-live-p job) (not (process-get job 'pr-review-index-write)))
+      (delete-process job))))
 
-(defun pr-review--background (label command callback &optional input as-buffer)
+(defun pr-review--background (label command callback &optional input as-buffer also-success)
   "Run COMMAND with LABEL, replacing this buffer's job, then call CALLBACK.
 Send the accessible region on stdin for INPUT.  With AS-BUFFER, the
-output buffer is only valid during CALLBACK."
+output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
+`pr-review--async-command'."
+  (when (and pr-review--job (process-get pr-review--job 'pr-review-index-write))
+    (user-error "Wait for the index update to finish"))
   (pr-review--cancel-job)
   (let ((origin (current-buffer)) (root default-directory) process finished)
     (setq process
@@ -231,7 +243,7 @@ output buffer is only valid during CALLBACK."
                          (funcall callback (pr-review--async-output result))
                        (quit (message "PR review cancelled"))
                        (error (message "PR review: %s" (error-message-string err)))))))))
-           as-buffer))
+           as-buffer also-success))
     (unless finished
       (process-put process 'pr-review-label label)
       (setq pr-review--job process)
@@ -1154,9 +1166,167 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
                                 (completing-read "Pull request for this commit: " urls nil t)
                               (car urls)))))))))
 
+(defvar-local pr-review--change-rows nil)
+(defvar-local pr-review--change-filter 'all)
+
+(defvar-keymap pr-review-changes-mode-map
+  :parent tabulated-list-mode-map
+  "n" #'next-line
+  "p" #'previous-line
+  "RET" #'pr-review-open-change
+  "a" #'pr-review-all-changes
+  "s" #'pr-review-stage-file
+  "u" #'pr-review-unstage-file
+  "f" #'pr-review-changes-filter
+  "g" #'pr-review-changes
+  "q" #'quit-window)
+
+(define-derived-mode pr-review-changes-mode tabulated-list-mode "Local Changes"
+  "Browse staged, unstaged and untracked files."
+  (setq tabulated-list-format [("State" 10 nil) ("Type" 4 nil) ("File" 0 nil)])
+  (hl-line-mode 1)
+  (tabulated-list-init-header))
+
+(defun pr-review--change-rows (status)
+  "Parse porcelain v1 STATUS with NUL delimiters and rename detection off."
+  (let (rows)
+    (dolist (entry (split-string status "\0" t))
+      (let* ((path (substring entry 3))
+             (name (if (string-match-p "[[:cntrl:]]" path)
+                       (let ((print-escape-newlines t) (print-escape-control-characters t))
+                         (prin1-to-string path))
+                     path)))
+        (cl-flet ((add (state code face)
+                    (push (list (cons state path)
+                                (vector (propertize (symbol-name state) 'face face) code name)) rows)))
+          (cond
+           ((string-prefix-p "??" entry) (add 'untracked "?" 'pr-review-draft))
+           ((member (substring entry 0 2) '("DD" "AU" "UD" "UA" "DU" "AA" "UU"))
+            (add 'unstaged (substring entry 0 2) 'pr-review-closed))
+           (t
+            (unless (= (aref entry 0) ?\s) (add 'staged (substring entry 0 1) 'pr-review-open))
+            (unless (= (aref entry 1) ?\s) (add 'unstaged (substring entry 1 2) 'pr-review-changes)))))))
+    (nreverse rows)))
+
+(defun pr-review-changes-filter (state)
+  "Show cached local changes matching STATE, or all."
+  (interactive (list (intern (completing-read "Show: " '("all" "staged" "unstaged" "untracked") nil t))))
+  (unless (derived-mode-p 'pr-review-changes-mode) (user-error "Open local changes first"))
+  (setq pr-review--change-filter state
+        tabulated-list-entries (if (eq state 'all) pr-review--change-rows
+                                 (seq-filter (lambda (row) (eq state (caar row))) pr-review--change-rows))
+        mode-line-process (format " [%s: %d]" state (length tabulated-list-entries)))
+  (tabulated-list-print t))
+
+;;;###autoload
+(defun pr-review-changes ()
+  "List local changes, keeping index and working tree edits separate."
+  (interactive)
+  (let ((default-directory (pr-review--root)))
+    (pr-review--refresh-changes (unless (derived-mode-p 'pr-review-changes-mode)
+                                  (format "*Local Changes: %s*" default-directory)))))
+
+(defun pr-review--refresh-changes (&optional name)
+  "Refresh the current list in place, or open NAME after Git returns."
+  (let ((root default-directory))
+    (pr-review--background
+     "Loading changes…"
+     '("git" "--no-optional-locks" "status" "--porcelain=v1" "-z" "--no-renames" "-uall")
+     (lambda (status)
+       (when name
+         (pop-to-buffer (get-buffer-create name))
+         (unless (derived-mode-p 'pr-review-changes-mode) (pr-review-changes-mode)))
+       (let ((id (tabulated-list-get-id)) (line (line-number-at-pos)))
+         (setq default-directory root pr-review--change-rows (pr-review--change-rows status))
+         (pr-review-changes-filter pr-review--change-filter)
+         ;; A state transition changes the row ID.  Follow the file if visible.
+         (when (and id (not (equal id (tabulated-list-get-id))))
+           (goto-char (point-min))
+           (forward-line (or (cl-position (cdr id) tabulated-list-entries :key #'cdar :test #'equal)
+                             (max 0 (1- (min line (length tabulated-list-entries))))))))))))
+
+(defun pr-review-stage-file ()
+  "Stage unstaged and untracked files in the region or on the current row."
+  (interactive nil pr-review-changes-mode)
+  (pr-review--update-index t))
+
+(defun pr-review-unstage-file ()
+  "Unstage staged files in the region or on the current row, keeping edits."
+  (interactive nil pr-review-changes-mode)
+  (pr-review--update-index nil))
+
+(defun pr-review--update-index (stage)
+  "Stage eligible selected rows if STAGE is non-nil, otherwise unstage them."
+  (unless (derived-mode-p 'pr-review-changes-mode) (user-error "Open local changes first"))
+  (let* ((selected (use-region-p))
+         (end (if selected (region-end) (line-end-position)))
+         paths)
+    (save-excursion
+      (when selected (goto-char (region-beginning)))
+      (beginning-of-line)
+      (while (< (point) end)
+        (pcase-let ((`(,state . ,path) (tabulated-list-get-id)))
+          (when (if stage (memq state '(unstaged untracked)) (eq state 'staged))
+            (when (and (file-directory-p path) (not (file-symlink-p path)))
+              (user-error "Refusing to update a directory recursively: %s" path))
+            (push path paths)))
+        (forward-line 1)))
+    (unless paths
+      (user-error (if stage "Select an unstaged or untracked row" "Select a staged row to unstage")))
+    (pr-review--background
+     (if stage "Staging…" "Unstaging…")
+     (append '("git" "--literal-pathspecs") (if stage '("add") '("reset" "-q"))
+             (cons "--" (nreverse paths)))
+     (lambda (_) (pr-review--refresh-changes)))
+    (when selected (deactivate-mark))
+    (when pr-review--job (process-put pr-review--job 'pr-review-index-write t))))
+
+(defun pr-review-open-change ()
+  "Show only the selected file's staged, unstaged or untracked patch."
+  (interactive nil pr-review-changes-mode)
+  (let ((id (or (tabulated-list-get-id) (user-error "No file on this row"))))
+    (pr-review--local-patches (list id) (car id))))
+
+(defun pr-review-all-changes ()
+  "Review all files in the current local changes filter in one diff."
+  (interactive nil pr-review-changes-mode)
+  (unless (and (derived-mode-p 'pr-review-changes-mode) tabulated-list-entries)
+    (user-error "No local changes listed"))
+  (pr-review--local-patches (mapcar #'car tabulated-list-entries) pr-review--change-filter))
+
+(defun pr-review--local-patches (ids filter)
+  "Batch tracked paths in IDS by state and show one patch for FILTER."
+  (let (batches)
+    (dolist (state '(staged unstaged untracked))
+      (let ((paths (mapcar #'cdr (seq-filter (lambda (id) (eq (car id) state)) ids))))
+        ;; Bound command-line size.  Git's no-index form takes one path pair.
+        (dolist (group (seq-partition paths (if (eq state 'untracked) 1 128)))
+          (push (cons state
+                      (pcase state
+                        ('staged (append '("--cached" "--no-renames" "--") group))
+                        ('unstaged (cons "--" group))
+                        ('untracked (list "--no-index" "--" null-device
+                                          (if (equal (car group) "-") "./-" (car group))))))
+                batches))))
+    (pr-review--show-patches
+     "diff" (nreverse batches)
+     (lambda ()
+       (pr-review-local-diff-mode)
+       (setq mode-line-process (format " [%s]" filter))
+       ;; A partially staged file has two distinct jump targets.
+       (when (eq filter 'all)
+         (dolist (entry pr-review--diff-files)
+           (let* ((pos (cdr entry))
+                  (label (format "[%s] " (get-text-property pos 'pr-review-state)))
+                  (overlay (make-overlay pos (1+ pos))))
+             (overlay-put overlay 'evaporate t)
+             (overlay-put overlay 'before-string (propertize label 'face 'bold))
+             (setcar entry (concat label (car entry))))))))))
+
 (defvar-local pr-review--history-path nil)
 (defvar-local pr-review--history-tip nil)
-(defvar-local pr-review--history-more nil)
+(defvar-local pr-review--history-more nil) ; Offset of the next page.
+(defvar-local pr-review--history-filter nil)
 (defconst pr-review--history-page-size 200)
 
 (defvar-keymap pr-review-history-mode-map
@@ -1171,7 +1341,7 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
 (keymap-set pr-review-history-mode-map "r" #'pr-review-range)
 
 (define-derived-mode pr-review-history-mode tabulated-list-mode "Git History"
-  "Browse commits that changed a local Git path."
+  "Browse a local Git history snapshot."
   (pr-review--setup-table))
 
 ;;;###autoload
@@ -1195,40 +1365,88 @@ without following it across renames.  Press RET to see a commit's patch."
          (tip (string-trim (pr-review--git "rev-parse" "--verify" "HEAD"))))
     (pr-review--history-page path tip 0 file)))
 
+(defvar-keymap pr-review-branch-mode-map
+  :parent pr-review-history-mode-map
+  "g" #'pr-review-branch-commits
+  "f" #'pr-review-branch-filter)
+
+(define-derived-mode pr-review-branch-mode pr-review-history-mode "Branch History"
+  "Browse the current branch's commits, newest first.")
+
+;;;###autoload
+(defun pr-review-branch-commits ()
+  "List commits reachable from HEAD, preserving the current branch filter."
+  (interactive)
+  (let ((default-directory (pr-review--root)))
+    (pr-review--history-page nil (string-trim (pr-review--git "rev-parse" "--verify" "HEAD"))
+                             0 default-directory pr-review--history-filter)))
+
+(defun pr-review-branch-filter (field &optional text)
+  "Filter the current history snapshot by author or title substring."
+  (interactive
+   (let ((field (intern (completing-read "Filter by: " '("author" "title" "clear") nil t nil nil "title"))))
+     (list field (unless (eq field 'clear) (read-string "Substring (blank clears): ")))))
+  (unless (derived-mode-p 'pr-review-branch-mode) (user-error "Open branch history first"))
+  (pr-review--history-page nil pr-review--history-tip 0 default-directory
+                           (when (and text (not (string-blank-p text))) (cons field text))))
+
 (defun pr-review-history-next-page ()
   "Append the next page of commits from the same history snapshot."
   (interactive nil pr-review-history-mode)
   (unless pr-review--history-more (user-error "No more history"))
   (pr-review--history-page pr-review--history-path pr-review--history-tip
-                           (length tabulated-list-entries)))
+                           pr-review--history-more nil pr-review--history-filter))
 
-(defun pr-review--history-page (path tip offset &optional file)
-  "Load PATH history at TIP, opening FILE's table or appending at OFFSET."
+(defun pr-review--history-page (path tip offset &optional file filter)
+  "Load PATH or branch history at TIP, opening FILE's table or appending at OFFSET."
   (let ((root default-directory) (limit pr-review--history-page-size))
     (pr-review--background
      (if file "Loading history…" "Loading more commits…")
-     (append pr-review--log-command
-             (list "--topo-order" "--full-history" "--simplify-merges" "--no-follow"
-                   (format "--max-count=%d" (1+ limit)) (format "--skip=%d" offset)
-                   tip "--" path))
+     (append pr-review--log-command '("--topo-order")
+             (when path '("--full-history" "--simplify-merges" "--no-follow"))
+             (when filter
+               (list "-i" "--fixed-strings"
+                     (concat (if (eq (car filter) 'author) "--author=" "--grep=") (cdr filter))))
+             (list (format "--max-count=%d" (1+ limit)) (format "--skip=%d" offset) tip "--")
+             (when path (list path)))
      (lambda (body)
-       (let ((rows (pr-review--commit-rows body)))
-         (unless rows (user-error "No committed changes for %s" (or file path)))
-         (when file
-           (pop-to-buffer (get-buffer-create (format "*Git History: %s*" file)))
-           (pr-review-history-mode)
-           (setq default-directory root pr-review--history-path path pr-review--history-tip tip))
-         (let ((old-format tabulated-list-format) (page (seq-take rows limit)))
-           (setq pr-review--history-more (> (length rows) limit)
-                 mode-line-process '((:eval (pr-review--selection-count))
-                                     (pr-review--history-more " [C-c n: more]"))
-                 tabulated-list-entries (nconc tabulated-list-entries page))
-           (pr-review--set-commit-columns tabulated-list-entries)
-           (if (or file (not (equal old-format tabulated-list-format)))
-               (tabulated-list-print (not file))
-             (save-excursion
-               (goto-char (point-max))
-               (dolist (row page) (apply tabulated-list-printer row))))))))))
+       (let* ((rows (pr-review--commit-rows body))
+              (more (and (> (length rows) limit) (+ offset limit)))
+              (page (seq-take rows limit)))
+         ;; Git also searches message bodies and email addresses.
+         (when filter
+           (let ((case-fold-search t) (pattern (regexp-quote (cdr filter)))
+                 (column (if (eq (car filter) 'author) 2 3)))
+             (setq page (seq-filter (lambda (row) (string-match-p pattern (aref (cadr row) column))) page))))
+         (if (and (null page) more)
+             (pr-review--history-page path tip more file filter)
+           (when file
+             (when (and path (null page)) (user-error "No committed changes for %s" file))
+             (pop-to-buffer (get-buffer-create
+                             (format (if path "*Git History: %s*" "*Branch History: %s*") file)))
+             (cond (path (pr-review-history-mode))
+                   ((derived-mode-p 'pr-review-branch-mode) (setq tabulated-list-entries nil))
+                   (t (pr-review-branch-mode)))
+             (setq default-directory root pr-review--history-path path pr-review--history-tip tip
+                   pr-review--history-filter filter))
+           (pr-review--display-history-page page more file)))))))
+
+(defun pr-review--display-history-page (page more initial)
+  "Append PAGE, saving the next offset MORE.  Redraw on INITIAL load."
+  (let ((old-format tabulated-list-format))
+    (setq pr-review--history-more more
+          mode-line-process '((:eval (pr-review--selection-count))
+                              (:eval (when pr-review--history-filter
+                                       (format " [%s: %s]" (car pr-review--history-filter)
+                                               (cdr pr-review--history-filter))))
+                              (pr-review--history-more " [C-c n: more]"))
+          tabulated-list-entries (nconc tabulated-list-entries page))
+    (pr-review--set-commit-columns tabulated-list-entries)
+    (if (or initial (not (equal old-format tabulated-list-format)))
+        (tabulated-list-print (not initial))
+      (save-excursion
+        (goto-char (point-max))
+        (dolist (row page) (apply tabulated-list-printer row))))))
 
 (defvar-keymap pr-review-history-diff-mode-map
   :parent diff-mode-map
@@ -1243,14 +1461,13 @@ without following it across renames.  Press RET to see a commit's patch."
 
 (define-derived-mode pr-review-history-diff-mode diff-mode "Git History Diff"
   "Read the unified patch for local commit history."
-  (pr-review--annotate-diff-paths)
-  (setq header-line-format '(:eval (pr-review--diff-context)))
+  (pr-review--setup-diff)
   (push (cons 'view-mode pr-review--history-view-mode-map)
         minor-mode-overriding-map-alist)
   (view-mode 1))
 
 (defun pr-review--history-patch (commit &optional first)
-  "Show the path-limited patch for COMMIT or the inclusive range FIRST to COMMIT."
+  "Show COMMIT or the inclusive range FIRST to COMMIT, respecting the history path."
   (let* ((parent (when first
                    (cadr (split-string (pr-review--git "rev-list" "--parents" "-n" "1" first)))))
          (args (if first
@@ -1258,7 +1475,7 @@ without following it across renames.  Press RET to see a commit's patch."
                          commit)
                  (list "-m" "--format=medium" "--no-notes" "--no-show-signature" commit))))
     (pr-review--show-patch
-     (if first "diff" "show") (append args (list "--" pr-review--history-path))
+     (if first "diff" "show") (append args '("--") (when pr-review--history-path (list pr-review--history-path)))
      (lambda ()
        (pr-review-history-diff-mode)
        (setq pr-review--diff-commit commit
@@ -1266,7 +1483,7 @@ without following it across renames.  Press RET to see a commit's patch."
                                      (cons parent commit)))))))
 
 (defun pr-review-history-commit ()
-  "Show the selected commit's patch for the history path."
+  "Show the selected commit's patch, limited to the path in Dired history."
   (interactive nil pr-review-history-mode)
   (let ((oid (or (tabulated-list-get-id) (user-error "No commit on this row"))))
     (pr-review--history-patch oid)))
@@ -1492,12 +1709,33 @@ commit in the displayed range."
             (string-trim (pr-review--git "rev-parse" "--verify" (concat old "^{commit}"))) new)))
 
 (defun pr-review-visit-change ()
-  "Open the file at point in the corresponding GitHub diff.
-Jump to the line when possible.  Ranges open at the file header."
-  (interactive nil pr-review-diff-mode pr-review-history-diff-mode)
+  "Visit the working-tree source in Local Diff, or the GitHub diff otherwise.
+Jump to the line when possible.  GitHub ranges open at the file header."
+  (interactive nil pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode)
+  (let ((path (or (pr-review--diff-path-at-point)
+                  (user-error "Move to a file in a unified review diff"))))
+    (if (derived-mode-p 'pr-review-local-diff-mode)
+        (pr-review--visit-local-change path)
+      (pr-review--visit-github-change path))))
+
+(defun pr-review--visit-local-change (path)
+  "Open PATH at the new-side line, even when point is on a removal."
+  (let ((file (expand-file-name (concat "./" path)))
+        (line (save-excursion
+                (beginning-of-line)
+                (when (looking-at-p "@@ ") (forward-line 1))
+                (nth 2 (pr-review--line-anchor t)))))
+    (unless (file-regular-p file)
+      (user-error "No working-tree file to visit: %s" path))
+    (find-file file)
+    (when line
+      (widen)
+      (goto-char (point-min))
+      (forward-line (max 0 (1- line))))))
+
+(defun pr-review--visit-github-change (path)
+  "Open PATH in the corresponding GitHub diff."
   (let* ((history (derived-mode-p 'pr-review-history-diff-mode))
-         (path (or (pr-review--diff-path-at-point)
-                   (user-error "Move to a file in a unified review diff")))
          (page (cond (pr-review--diff-range (pr-review--compare-url-path pr-review--diff-range))
                      (pr-review--diff-commit
                       (concat (if history "/commit/" "/commits/") pr-review--diff-commit))
@@ -1590,7 +1828,7 @@ In Dired history, limit the diff to the original file or directory."
         (progn
           (setq first (tabulated-list-get-id (region-beginning))
                 last (tabulated-list-get-id (1- (region-end))))
-          ;; Dired history lists descendants before their ancestors.
+          ;; Local history lists descendants before their ancestors.
           (when history (cl-rotatef first last)))
       (let ((choices (mapcar (lambda (row)
                                (cons (mapconcat #'identity (cadr row) " ") (car row)))
@@ -1614,12 +1852,10 @@ In Dired history, limit the diff to the original file or directory."
   (let ((path (get-text-property (point) 'pr-review-path)))
     (if (and path (string-prefix-p "\"" path)) (read path) path)))
 
-(defvar-local pr-review--diff-files nil)
-
 (defun pr-review-jump-to-file ()
   "Jump to the first changed line for a file in the current unified diff.
 If the file has no changed lines, jump to its diff header instead."
-  (interactive nil pr-review-diff-mode)
+  (interactive nil pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode)
   (let ((files (if (buffer-narrowed-p)
                    (seq-filter (lambda (entry) (<= (point-min) (cdr entry) (1- (point-max))))
                                pr-review--diff-files)
@@ -1635,8 +1871,9 @@ If the file has no changed lines, jump to its diff header instead."
           (when-let* ((change (text-property-search-forward 'pr-review-change t t)))
             (goto-char (prop-match-beginning change))))))))
 
-(defun pr-review--line-anchor ()
-  "Return (PATH SIDE LINE) for the diff line at point, or nil."
+(defun pr-review--line-anchor (&optional new-side)
+  "Return (PATH SIDE LINE) for the diff line at point, or nil.
+With NEW-SIDE, map removed lines to their position in the new file."
   (save-excursion
     (save-restriction
       (widen)
@@ -1649,7 +1886,7 @@ If the file has no changed lines, jump to its diff header instead."
                    (looking-at "@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)? +[+]\\([0-9]+\\)"))
           (let ((old (string-to-number (match-string 1)))
                 (new (string-to-number (match-string 2)))
-                (left (eq kind ?-)))
+                (left (and (not new-side) (eq kind ?-))))
             (forward-line 1)
             (while (< (point) target)
               (pcase (char-after)
@@ -1756,11 +1993,25 @@ If the file has no changed lines, jump to its diff header instead."
 
 (defun pr-review-toggle-fold ()
   "Fold or unfold the current hunk or file section."
-  (interactive nil pr-review-diff-mode)
+  (interactive nil pr-review-diff-mode pr-review-local-diff-mode pr-review-history-diff-mode)
   (outline-back-to-heading)
   (if (outline-invisible-p (line-end-position))
       (outline-show-subtree)
     (outline-hide-subtree)))
+
+(defun pr-review-toggle-all-folds ()
+  "Collapse all files, or expand everything if already collapsed."
+  (interactive nil pr-review-diff-mode pr-review-local-diff-mode pr-review-history-diff-mode)
+  (if (save-excursion
+        (goto-char (point-min))
+        (let ((case-fold-search nil) visible)
+          (while (and (not visible) (re-search-forward "^diff --" nil t))
+            (setq visible (not (outline-invisible-p (line-end-position)))))
+          visible))
+      (progn
+        (outline-hide-sublevels 1)
+        (when (invisible-p (point)) (outline-back-to-heading)))
+    (outline-show-all)))
 
 (defun pr-review--mark-change-starts ()
   "Mark the first line of each contiguous change in a unified patch."
@@ -1794,31 +2045,23 @@ If the file has no changed lines, jump to its diff header instead."
 
 (defun pr-review-next-change ()
   "Move to the next visible block of added or removed lines."
-  (interactive nil pr-review-diff-mode)
+  (interactive nil pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode)
   (pr-review--move-change nil))
 
 (defun pr-review-previous-change ()
   "Move to the previous visible block of added or removed lines."
-  (interactive nil pr-review-diff-mode)
+  (interactive nil pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode)
   (pr-review--move-change t))
 
 (defvar-keymap pr-review-diff-mode-map
   :parent diff-mode-map
   "g" #'pr-review-refresh
-  "TAB" #'pr-review-toggle-fold
-  "<tab>" #'pr-review-toggle-fold
-  "<backtab>" #'outline-cycle-buffer
-  "] c" #'pr-review-next-change
-  "[ c" #'pr-review-previous-change
   "q" #'quit-window
   "C-c C-c" #'pr-review-comment-at-point
   "C-c C-j" #'pr-review-visit-change
   "C-c C-o" #'pr-review-visit
   "S" #'pr-review-submit
   "<remap> <diff-apply-hunk>" #'undefined)
-
-;; Install on reload too, for diff buffers that are already open.
-(keymap-set pr-review-diff-mode-map "C-c C-p" #'pr-review-jump-to-file)
 
 (defun pr-review--annotate-diff-paths ()
   "Mark each Git patch section and index its header for file jumps."
@@ -1841,20 +2084,25 @@ If the file has no changed lines, jump to its diff header instead."
             (when path
               (put-text-property start end 'pr-review-path path)
               (overlay-put (make-overlay start (line-end-position)) 'face '(:overline t))
-              (when (derived-mode-p 'pr-review-diff-mode)
-                (push (cons (pr-review--diff-path-at-point) start) pr-review--diff-files)))
+              (push (cons (pr-review--diff-path-at-point) start) pr-review--diff-files))
             (setq end start)))))))
 
 (defun pr-review--diff-context ()
   "Keep the filename visible even when its directory does not fit."
-  (let* ((path (or (get-text-property (max (point-min) (min (point) (1- (point-max))))
-                                      'pr-review-path) ""))
+  (let* ((pos (max (point-min) (min (point) (1- (point-max)))))
+         (state (get-text-property pos 'pr-review-state))
+         (relative (get-text-property pos 'pr-review-path))
+         (path (if (and state relative)
+                   (concat (file-name-nondirectory (directory-file-name default-directory)) "/" relative)
+                 (or relative "")))
          (file (file-name-nondirectory path))
          (room (max 1 (- (window-body-width) 2
                          (string-width (or (nth 1 pr-review--loading-header) "")))))
          (extra (- room (string-width file)))
          (drafts (pr-review--draft-count))
-         (status (if pr-review--status (concat (pr-review--status-text pr-review--status) " · ") "")))
+         (status (cond (state (format "[%s] " state))
+                       (pr-review--status (concat (pr-review--status-text pr-review--status) " · "))
+                       (t ""))))
     (when (> (string-width drafts) extra) (setq drafts ""))
     (when (> (+ (string-width status) (string-width drafts)) extra) (setq status ""))
     (let* ((width (- room (string-width status) (string-width drafts)))
@@ -1864,8 +2112,32 @@ If the file has no changed lines, jump to its diff header instead."
                        (t (truncate-string-to-width file width nil nil "…")))))
       (concat " " status (string-replace "%" "%%" name) drafts))))
 
+(defvar-keymap pr-review-local-diff-mode-map
+  :parent diff-mode-map
+  "RET" #'pr-review-visit-change
+  "C-c C-j" #'pr-review-visit-change
+  "q" #'quit-window
+  "<remap> <diff-apply-hunk>" #'undefined)
+
+(dolist (map (list pr-review-diff-mode-map pr-review-local-diff-mode-map
+                   pr-review--history-view-mode-map pr-review-history-diff-mode-map))
+  (keymap-set map "TAB" #'pr-review-toggle-fold)
+  (keymap-set map "<tab>" #'pr-review-toggle-fold)
+  (keymap-set map "<backtab>" #'outline-cycle-buffer)
+  (keymap-set map "C-c TAB" #'pr-review-toggle-all-folds)
+  (keymap-set map "C-c C-p" #'pr-review-jump-to-file)
+  (keymap-set map "] c" #'pr-review-next-change)
+  (keymap-set map "[ c" #'pr-review-previous-change))
+
+(define-derived-mode pr-review-local-diff-mode diff-mode "Local Diff"
+  "Read a local change without applying hunks."
+  (pr-review--setup-diff))
+
 (define-derived-mode pr-review-diff-mode diff-mode "PR Diff"
   "Read a unified PR diff without applying hunks."
+  (pr-review--setup-diff))
+
+(defun pr-review--setup-diff ()
   (setq buffer-read-only t)
   (outline-minor-mode 1)
   (pr-review--annotate-diff-paths)
@@ -1877,25 +2149,42 @@ If the file has no changed lines, jump to its diff header instead."
 
 (defun pr-review--show-patch (operation args initialize)
   "Generate a Git patch in the background and INITIALIZE its display on success."
-  (let ((root default-directory) (name (concat (buffer-name) " diff")))
-    (pr-review--background
-     "Loading diff…"
-     (append (list "git" "-c" "core.quotePath=false" "--literal-pathspecs" operation
-                   "--patch" "--no-color" "--no-ext-diff" "--no-textconv" "--no-relative"
-                   "--src-prefix=a/" "--dst-prefix=b/") args)
-     (lambda (output)
-       (if (zerop (buffer-size output))
-           (message "No changes between these revisions")
-         (let ((buffer (get-buffer-create name)))
-           (with-current-buffer buffer
-             (let ((inhibit-read-only t) (buffer-undo-list t))
-               (erase-buffer)
-               (insert-buffer-substring output))
-             (setq default-directory root)
-             (funcall initialize)
-             (goto-char (point-min)))
-           (pop-to-buffer buffer))))
-     nil t)))
+  (pr-review--show-patches operation (list (cons nil args)) initialize))
+
+(defun pr-review--show-patches (operation batches initialize)
+  "Run Git OPERATION for each (STATE . ARGS) in BATCHES, then INITIALIZE once."
+  (let ((root default-directory) (name (concat (buffer-name) " diff"))
+        (command (list "git" "-c" "core.quotePath=false" "--literal-pathspecs" operation
+                       "--patch" "--no-color" "--no-ext-diff" "--no-textconv" "--no-relative"
+                       "--src-prefix=a/" "--dst-prefix=b/"))
+        parts)
+    (cl-labels
+        ((load-next ()
+           (pcase-let ((`(,state . ,args) (pop batches)))
+             (pr-review--background
+              "Loading diff…" (append command args)
+              (lambda (output)
+                ;; Only the final process buffer is still live at display time.
+                (unless (zerop (buffer-size output))
+                  (push (cons state (if batches (with-current-buffer output (buffer-string)) output)) parts))
+                (cond (batches (load-next))
+                      (parts (display-parts))
+                      (t (message "No changes between these revisions"))))
+              nil t (when (eq state 'untracked) 1))))
+         (display-parts ()
+           (let ((buffer (get-buffer-create name)))
+             (with-current-buffer buffer
+               (let ((inhibit-read-only t) (buffer-undo-list t))
+                 (erase-buffer)
+                 (pcase-dolist (`(,state . ,part) (nreverse parts))
+                   (let ((start (point)))
+                     (if (bufferp part) (insert-buffer-substring part) (insert part))
+                     (when state (put-text-property start (point) 'pr-review-state state)))))
+               (setq default-directory root)
+               (funcall initialize)
+               (goto-char (point-min)))
+             (pop-to-buffer buffer))))
+      (load-next))))
 
 (defun pr-review--compare (old new &optional whole-pr)
   (if pr-review--side-by-side
@@ -1977,19 +2266,30 @@ If the file has no changed lines, jump to its diff header instead."
                  "RET  Commit diff   r  Range    a  Whole PR    v  Unified/Ediff\nS    Submit review")
                 ('pr-review-history-mode
                  "RET  Commit diff   r  Range    C-c n  More commits")
+                ('pr-review-branch-mode
+                 "RET  Commit diff   r  Range    C-c n  More commits\nf  Filter by author or title")
+                ('pr-review-changes-mode
+                 "RET  File diff     a  Diff all listed files\ns  Stage files     u  Unstage files (current row or selection)\nf  All / staged / unstaged / untracked")
                 ('pr-review-diff-mode
-                 "]c / [c  Next/previous change    TAB  Fold (Evil: za)\nC-c C-p  Jump to file            C-c C-j  Open change on GitHub\nC-c C-c  Comment (whole PR)      S  Submit review")
+                 "C-c C-j  Open change on GitHub\nC-c C-c  Comment (whole PR)      S  Submit review")
                 ('pr-review-history-diff-mode "C-c C-j  Open change on GitHub")
+                ('pr-review-local-diff-mode "RET / C-c C-j  Visit working-tree file at change")
                 (_ (user-error "Open a review buffer first")))))
     (with-help-window "*PR Review Help*"
       (with-current-buffer origin
         (princ (format "%s\n\n" mode-name))
         (when (derived-mode-p 'tabulated-list-mode)
           (princ "n / p  Next/previous row (Evil: j / k)\n"))
+        (when (derived-mode-p 'diff-mode)
+          (princ "]c / [c  Next/previous change    C-c C-p  Jump to file\n")
+          (princ "TAB  Fold (Evil: za)    C-c TAB  Fold/unfold all (Evil: zA)\n"))
         (princ keys)
-        (unless (derived-mode-p 'pr-review-history-mode 'pr-review-history-diff-mode)
+        (when (derived-mode-p 'pr-review-list-mode 'pr-review-mode 'pr-review-diff-mode
+                              'pr-review-branch-mode 'pr-review-changes-mode)
           (princ "\ng  Refresh (Evil: gr)"))
-        (princ "\nC-c C-o  Open PR on GitHub\n\\  Toggle plain text     q  Return\n")))))
+        (unless (derived-mode-p 'pr-review-changes-mode 'pr-review-local-diff-mode)
+          (princ "\nC-c C-o  Open PR on GitHub"))
+        (princ "\n\\  Toggle plain text     q  Return\n")))))
 
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
@@ -2023,17 +2323,36 @@ If the file has no changed lines, jump to its diff header instead."
     "S" #'pr-review-submit
     "q" #'quit-window)
   (evil-define-key* 'visual pr-review-mode-map "r" #'pr-review-range)
-  (evil-define-key* '(normal motion) pr-review-history-mode-map
-    (kbd "C-c n") #'pr-review-history-next-page
-    (kbd "RET") #'pr-review-history-commit
-    "r" #'pr-review-range
+  (dolist (map (list pr-review-history-mode-map pr-review-branch-mode-map))
+    (evil-define-key* '(normal motion) map
+      (kbd "C-c n") #'pr-review-history-next-page
+      (kbd "RET") #'pr-review-history-commit
+      "r" #'pr-review-range
+      "q" #'quit-window)
+    (evil-define-key* 'visual map "r" #'pr-review-range))
+  (evil-define-key* '(normal motion) pr-review-branch-mode-map
+    "f" #'pr-review-branch-filter
+    "gr" #'pr-review-branch-commits)
+  (evil-define-key* '(normal motion) pr-review-changes-mode-map
+    (kbd "RET") #'pr-review-open-change
+    "a" #'pr-review-all-changes
+    "f" #'pr-review-changes-filter
+    "gr" #'pr-review-changes
     "q" #'quit-window)
-  (evil-define-key* 'visual pr-review-history-mode-map "r" #'pr-review-range)
+  (evil-define-key* '(normal motion visual) pr-review-changes-mode-map
+    "s" #'pr-review-stage-file
+    "u" #'pr-review-unstage-file)
+  (evil-define-key* '(normal motion) pr-review-local-diff-mode-map
+    (kbd "RET") #'pr-review-visit-change
+    "q" #'quit-window)
+  (dolist (map (list pr-review-diff-mode-map pr-review-local-diff-mode-map pr-review-history-diff-mode-map))
+    (evil-define-key* '(normal motion) map
+      "]c" #'pr-review-next-change
+      "[c" #'pr-review-previous-change
+      "za" #'pr-review-toggle-fold
+      "zA" #'pr-review-toggle-all-folds))
   (evil-define-key* '(normal motion) pr-review-diff-mode-map
     "gr" #'pr-review-refresh
-    "]c" #'pr-review-next-change
-    "[c" #'pr-review-previous-change
-    "za" #'pr-review-toggle-fold
     "S" #'pr-review-submit
     "q" #'quit-window))
 

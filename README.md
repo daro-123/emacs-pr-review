@@ -29,6 +29,29 @@ In a file from a local Git clone, put the cursor on a line and run `M-x pr-revie
 
 Uncommitted lines (including unsaved edits) have no PR. The command reports when GitHub has no PR association for the commit; it doesn’t search open PRs for proposed edits to the same line.
 
+## Review the current branch
+
+Run `M-x pr-review-branch-commits` in a local clone to list commits reachable from `HEAD`, newest first. This includes merged history, not just commits ahead of the upstream branch. No GitHub connection is needed.
+
+- `RET` opens a commit’s unified diff across all files. `q` returns to the list.
+- `r` compares an inclusive range. Select rows or choose the older commit first and the newer one second. Filters hide rows, not intervening changes in a range.
+- `f` searches the full history by author name or title (case-insensitive substring). Choose **clear** to reset.
+- `C-c n` loads older commits from the same snapshot, up to 200 at a time. `g` (`gr` in Evil) refreshes from `HEAD` and retains the filter.
+
+## Review local changes
+
+Run `M-x pr-review-changes` to list staged, unstaged and untracked files on disk. A partially staged file has two rows. The **Type** column uses Git status codes (`M` modified, `A` added, `D` deleted, `?` untracked). Renames appear as a deletion and an addition.
+
+Press `f` to show **all**, **staged**, **unstaged** or **untracked** rows without rerunning Git. `g` (`gr` in Evil) refreshes the list. Press `a` (`M-x pr-review-all-changes`) to review **all listed files in one unified diff**. For example, choose `f` → **unstaged**, then `a` to see every unstaged edit together. In the **all** view, file headers and `C-c C-p` jump targets include the state, so you can distinguish the staged and unstaged patches for the same file. Use `]c` / `[c` to move between changes and `q` to return.
+
+`RET` loads only that row’s patch: staged compares `HEAD` to the index, unstaged compares the index to the working tree, and untracked shows the file as new. `q` returns to the list.
+
+Inside a local diff, press `RET` or `C-c C-j` (`pr-review-visit-change`) to open the working-tree file at the corresponding line. The header follows point and shows the state and path, for example `[unstaged] my-repo/src/main.el`. Removed lines jump to the deletion position. Staged patches use the index line number, so additional edits can shift the location. Deleted files are not recreated.
+
+To update several files at once, select rows with an Emacs region (`C-SPC` and move) or Evil Visual Line (`V` then `j` / `k`). Press `s` to stage the selected unstaged and untracked rows, or `u` to unstage the selected staged rows. Other rows are skipped. Without a selection, both keys act on the current row.
+
+`s` (`pr-review-stage-file`) stages whole files as saved on disk. With `u` (`pr-review-unstage-file`), newly added files become untracked again; previously committed files stay tracked. Neither command edits or deletes working-tree files. The list refreshes automatically and keeps your filter.
+
 ## Show commit changes from Dired
 
 In Dired, put point on a file or directory and run `M-x pr-review-dired-history`. The commit list shows the hash, date, author, and subject for commits reachable from `HEAD` that affected that path. A directory includes all files beneath it. Press `RET` on a commit to see only its changes for the selected path, then `q` to go back to the list. Press `q` again to return to Dired. The history doesn’t follow renames or show uncommitted changes, and no GitHub connection is needed.
@@ -89,14 +112,14 @@ In the commit list:
 
 To review a range without prompts, select commit rows and press `r`. In Evil, press `V`, extend the selection with `j` or `k`, then press `r`. A range compares the top commit's first parent to the bottom commit (both rows are included). The first commit must be an ancestor of the last; any changes merged between those snapshots are included.
 
-- **Unified (default):** Git generates the patch in the background. Selecting another comparison from the same list cancels the previous one. File headers have a line above them. The diff header prioritizes the filename over directories, review status, and draft counts. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
+- **Unified (default):** Git generates the patch in the background. Selecting another comparison from the same list cancels the previous one. File headers have a line above them. The diff header prioritizes the filename over directories, review status, and draft counts. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). In any unified review diff, `C-c TAB` (`M-x pr-review-toggle-all-folds`, Evil `zA`) collapses all files, or expands everything if all files are collapsed. `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
 - **Side by side:** Pick a changed file to see the before and after versions in Ediff. Use `n` / `p` in the Ediff control window to move between differences and `q` to return. Use unified view for binary files, submodules, renames, and permission-only changes.
 
 In a unified diff, press `C-c C-p` (`M-x pr-review-jump-to-file`) and type part of a filename or path. Select a match to unfold that file’s patch and jump to its first added or removed line in the current diff, without opening the working-tree file. For a patch with no changed lines, such as a pure rename, the jump stops at the file’s diff header. This works in Emacs and Evil.
 
 Press `C-c C-o` (`M-x pr-review-visit`) in a unified PR diff to open the PR overview on GitHub, whether you’re viewing one commit, a range, or the whole PR.
 
-Press `C-c C-j` (`M-x pr-review-visit-change`) in a unified diff to open the file at point on GitHub. From a hunk in a single-commit or whole-PR diff it also targets the line at point, except in a Dired merge patch where the local changes can be shown against several parents. A multi-commit range opens at the file header in the exact comparison: the first selected commit’s parent through the last selected commit.
+Press `C-c C-j` (`M-x pr-review-visit-change`) in a PR or history diff to open the file at point on GitHub. From a hunk in a single-commit or whole-PR diff it also targets the line at point, except in a Dired merge patch where the local changes can be shown against several parents. A multi-commit range opens at the file header in the exact comparison: the first selected commit’s parent through the last selected commit.
 
 ### Plain-text view
 
