@@ -15,6 +15,14 @@ Install `pr-review.el` with `M-x package-install-file`, or add it to your init f
 
 An empty PR list shows **Loading pull requests…** or **Searching pull requests…**. When content is already visible, look in the buffer header for progress while opening a PR, finding a line’s history, loading commits or diffs, searching, or refreshing results. The indicator disappears when the request finishes, fails, or is cancelled.
 
+## Display and shortcuts
+
+Press `?` in a list or unified diff for shortcuts specific to that view. This also works in Evil Normal state, where it replaces backward search in these buffers.
+
+Tables highlight the current row and put titles and commit subjects before authors and dates. As the window narrows, the date disappears first, then the author. Commit hashes start at eight characters and expand to distinguish the loaded commits. Hover over a shortened field or press `\` to see the full row. Wrapped list entries use a hanging indent. To customize colors, run `M-x customize-group RET pr-review RET`.
+
+The PR list mode line highlights active filters and shows the state, result count, page (`P1`, `P2`, …), and repository. Only non-default sorting is labeled. The commit view shows the PR title, status, draft count, and **Ediff** when selected. Selecting rows in either commit list shows the number of commits in the range. In narrow windows, `[…]` indicates background work.
+
 ## Find the PR for a source line
 
 In a file from a local Git clone, put the cursor on a line and run `M-x pr-review-at-point`. It runs Git blame and GitHub lookup in the background to find the commit that last changed the line, then opens its GitHub PR in Emacs. If GitHub reports several PRs, pick one from the prompt.
@@ -81,7 +89,7 @@ In the commit list:
 
 To review a range without prompts, select commit rows and press `r`. In Evil, press `V`, extend the selection with `j` or `k`, then press `r`. A range compares the top commit's first parent to the bottom commit (both rows are included). The first commit must be an ancestor of the last; any changes merged between those snapshots are included.
 
-- **Unified (default):** Git generates the patch in the background. Selecting another comparison from the same list cancels the previous one. Emacs shows the repository-relative path in the echo area when you enter a different file. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
+- **Unified (default):** Git generates the patch in the background. Selecting another comparison from the same list cancels the previous one. File headers have a line above them. The diff header prioritizes the filename over directories, review status, and draft counts. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
 - **Side by side:** Pick a changed file to see the before and after versions in Ediff. Use `n` / `p` in the Ediff control window to move between differences and `q` to return. Use unified view for binary files, submodules, renames, and permission-only changes.
 
 In a unified diff, press `C-c C-p` (`M-x pr-review-jump-to-file`) and type part of a filename or path. Select a match to unfold that file’s patch and jump to its first added or removed line in the current diff, without opening the working-tree file. For a patch with no changed lines, such as a pure rename, the jump stops at the file’s diff header. This works in Emacs and Evil.
@@ -92,7 +100,7 @@ Press `C-c C-j` (`M-x pr-review-visit-change`) in a unified diff to open the fil
 
 ### Plain-text view
 
-Press `\` (`M-x pr-review-plain-text-mode`) in the PR list, either commit list, or a unified diff to toggle plain text for that buffer. Lists show full fields without column padding, and diffs drop syntax coloring. Long lines wrap, and review commands such as `RET` and inline comments still work. Press `\` again to restore the normal view. This also works in Evil Normal state; Ediff keeps its own display.
+Press `\` (`M-x pr-review-plain-text-mode`) in the PR list, either commit list, or a unified diff to toggle plain text for that buffer. Lists keep the same colors, column order, and short hashes. Long subjects and names expand instead of being clipped, and hidden metadata appears at the end of the row. Diffs drop syntax coloring. Long lines wrap, and review commands such as `RET` and inline comments still work. Press `\` again to restore the normal view. This also works in Evil Normal state; Ediff keeps its own display.
 
 ### Evil keys
 
@@ -102,7 +110,7 @@ When Evil is enabled, the PR list, commit list, and unified diff start in Normal
 
 **Inline comments:** From the commit list, press `a` in unified view to open the whole PR. Move to a diff line and press `C-c C-c` (`M-x pr-review-comment-at-point`). To attach one comment to several lines, select them first (for example, with Evil’s linewise Visual mode, `V`), then press `C-c C-c`. The selection must stay in one hunk. Select removed lines separately from added or unchanged context lines.
 
-Repeat on as many lines, selections, or files as needed. To edit a draft, run the command again on the same line or range; clear the text to remove it. Drafts are kept in memory, not posted individually.
+Repeat on as many lines, selections, or files as needed. To edit a draft, run the command again on the same line or range; clear the text to remove it. Drafts appear below the last commented line, with a vertical guide on each line and a fringe marker in graphical Emacs. Plain-text mode hides these annotations without deleting them. Drafts are kept in memory, not posted individually.
 
 Press `S` (also in Evil) or run `M-x pr-review-submit` from the commit list or unified diff. Choose **Comment**, **Approve**, or **Request changes**, then confirm to send the review and all its inline drafts together. A review body is required for change requests and comments without inline drafts. Use `C-q C-j` to insert a newline in a body.
 
