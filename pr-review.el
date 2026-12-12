@@ -112,11 +112,12 @@ Keep the underlying review mode and its commands active."
 (defun pr-review--git (&rest args)
   (apply #'pr-review--run "git" args))
 
-(defun pr-review--async-command (name command callback)
+(defun pr-review--async-command (name command callback &optional as-buffer)
   "Run COMMAND asynchronously and pass CALLBACK a result plist.
 The plist has :success, :output and :diagnostic.  Return the process,
 or nil when it cannot start.  CALLBACK runs immediately with :success
-nil when the process cannot be started."
+nil when the process cannot be started.  With AS-BUFFER, successful
+:output is a buffer valid only during CALLBACK instead of a string."
   (let ((stdout (generate-new-buffer " *pr-review stdout*"))
         (stderr (generate-new-buffer " *pr-review stderr*"))
         failure
@@ -132,12 +133,13 @@ nil when the process cannot be started."
                    (when (memq status '(exit signal failed killed))
                      (unwind-protect
                          (when (memq status '(exit signal failed))
-                           (funcall callback
-                                    (list :success (and (eq status 'exit)
-                                                        (zerop (process-exit-status proc)))
-                                          :output (with-current-buffer stdout (buffer-string))
-                                          :diagnostic (with-current-buffer stderr
-                                                        (string-trim (buffer-string))))))
+                           (let ((success (and (eq status 'exit) (zerop (process-exit-status proc)))))
+                             (funcall callback
+                                      (list :success success
+                                            :output (if (and success as-buffer) stdout
+                                                      (with-current-buffer stdout (buffer-string)))
+                                            :diagnostic (with-current-buffer stderr
+                                                          (string-trim (buffer-string)))))))
                        (kill-buffer stdout)
                        (kill-buffer stderr)))))))
       (error
@@ -160,6 +162,48 @@ nil when the process cannot be started."
                              (pr-review--api-error-details body)
                              "request failed"))))
     body))
+
+(defvar-local pr-review--job nil)
+
+(defun pr-review--cancel-job ()
+  (when-let* ((job pr-review--job))
+    (setq pr-review--job nil)
+    (pr-review--update-loading)
+    (when (process-live-p job) (delete-process job))))
+
+(defun pr-review--background (label command callback &optional input as-buffer)
+  "Run COMMAND with LABEL, replacing this buffer's job, then call CALLBACK.
+Send the accessible region on stdin for INPUT.  With AS-BUFFER, the
+output buffer is only valid during CALLBACK."
+  (pr-review--cancel-job)
+  (let ((origin (current-buffer)) (root default-directory) process finished)
+    (setq process
+          (pr-review--async-command
+           "pr-review" command
+           (lambda (result)
+             (setq finished t)
+             (when (buffer-live-p origin)
+               (with-current-buffer origin
+                 (when (eq process pr-review--job)
+                   (setq pr-review--job nil)
+                   (pr-review--update-loading)
+                   (let ((default-directory root))
+                     (condition-case err
+                         (funcall callback (pr-review--async-output result))
+                       (quit (message "PR review cancelled"))
+                       (error (message "PR review: %s" (error-message-string err)))))))))
+           as-buffer))
+    (unless finished
+      (process-put process 'pr-review-label label)
+      (setq pr-review--job process)
+      (pr-review--update-loading)
+      (add-hook 'kill-buffer-hook #'pr-review--cancel-job nil t)
+      (add-hook 'change-major-mode-hook #'pr-review--cancel-job nil t)
+      (when input
+        (set-process-coding-system process (car (process-coding-system process))
+                                   buffer-file-coding-system)
+        (process-send-region process (point-min) (point-max))
+        (process-send-eof process)))))
 
 (defun pr-review--root ()
   (when (file-remote-p default-directory)
@@ -197,6 +241,35 @@ nil when the process cannot be started."
 (defvar-local pr-review--list-refreshing nil)
 (defvar-local pr-review--list-preview nil) ; Partial view, separate from committed paging state.
 
+(defvar pr-review--list-cache nil
+  "Recent repository resolutions and complete PR pages, newest first.")
+(defvar-local pr-review--list-context nil)
+(defvar-local pr-review--list-pending nil)
+
+(defun pr-review--list-remember (key value)
+  (setq pr-review--list-cache
+        (cons (cons key value)
+              (seq-take (assoc-delete-all key pr-review--list-cache) 31))))
+
+(defun pr-review--list-print ()
+  "Keep the selected PR and the first visible PR across table redraws."
+  (let* ((window (get-buffer-window (current-buffer) t))
+         (top (and window (tabulated-list-get-id (window-start window)))))
+    (tabulated-list-print t)
+    (when-let* ((id top)
+                (pos (text-property-any (point-min) (point-max) 'tabulated-list-id id)))
+      (set-window-start window pos t))))
+
+(defun pr-review--list-display (prs state oldest cursors filter next)
+  (setq pr-review--list-preview nil
+        pr-review--list-prs prs
+        pr-review--list-filter filter
+        pr-review--list-state state
+        pr-review--list-oldest-first oldest
+        pr-review--list-cursors cursors
+        pr-review--list-next-cursor next)
+  (pr-review--list-print))
+
 (defun pr-review--list-repository-command ()
   (let ((override (getenv "GH_REPO")))
     (append '("gh" "repo" "view" "--json" "url,nameWithOwner")
@@ -208,8 +281,9 @@ nil when the process cannot be started."
          (host (url-host (url-generic-parse-url (alist-get 'url repo)))))
     (cons host (split-string (alist-get 'nameWithOwner repo) "/"))))
 
-(defun pr-review--list-repository ()
-  (pr-review--parse-list-repository (apply #'pr-review--run (pr-review--list-repository-command))))
+(defun pr-review--list-repository (callback)
+  (pr-review--background "Loading repository…" (pr-review--list-repository-command)
+                         (lambda (body) (funcall callback (pr-review--parse-list-repository body)))))
 
 (defun pr-review--feedback-timeline (count &optional before)
   (format "timelineItems(last: %d%s, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW]) {
@@ -218,7 +292,7 @@ nil when the process cannot be started."
       ... on PullRequestReview { state body comments(first: 1) { totalCount } }
     }
     pageInfo { hasPreviousPage startCursor }
-  }" count (if before ", before: $before" "")))
+  }" count (if before (concat ", before: " (json-serialize before)) "")))
 
 (defun pr-review--my-feedback-p (item)
   (and (eq t (alist-get 'viewerDidAuthor item))
@@ -229,34 +303,61 @@ nil when the process cannot be started."
                   (or (not (string-blank-p (alist-get 'body item)))
                       (> (alist-get 'totalCount (alist-get 'comments item)) 0)))))))
 
-(defun pr-review--feedback-older-args (timeline number host owner repo)
-  (let ((info (alist-get 'pageInfo timeline)))
-    (when (eq t (alist-get 'hasPreviousPage info))
-      (list "api" "graphql" "--hostname" host "-f"
-            (format "query=query($owner: String!, $repo: String!, $number: Int!, $before: String!) {
-  repository(owner: $owner, name: $repo) { pullRequest(number: $number) { %s } }
-}" (pr-review--feedback-timeline 100 t))
-            "-f" (concat "owner=" owner) "-f" (concat "repo=" repo)
-            "-F" (format "number=%d" number)
-            "-f" (concat "before=" (alist-get 'startCursor info))))))
+(defvar-local pr-review--feedback-cache nil
+  "Older feedback results keyed by (PR number . cursor), cleared on refresh.")
 
-(defun pr-review--parse-feedback-timeline (body number)
-  (or (map-nested-elt (json-parse-string body :object-type 'alist :array-type 'list :null-object nil)
-                      '(data repository pullRequest timelineItems))
-      (user-error "GitHub did not return the feedback timeline for PR #%d" number)))
+(defun pr-review--feedback-batch (host owner repo pending matches resume)
+  "Resolve up to ten older timelines in one request, then call RESUME."
+  (let* ((batch (seq-take pending 10))
+         (fields (cl-loop for (number . cursor) in batch for i from 0
+                          collect (format "p%d: pullRequest(number: %d) { %s }"
+                                          i number (pr-review--feedback-timeline 100 cursor))))
+         (query (format "query($owner: String!, $repo: String!) {
+  repository(owner: $owner, name: $repo) { %s } }" (string-join fields "\n"))))
+    (pr-review--list-request
+     (list "api" "graphql" "--hostname" host "-f" (concat "query=" query)
+           "-f" (concat "owner=" owner) "-f" (concat "repo=" repo))
+     matches
+     (lambda (body)
+       (let ((data (map-nested-elt (json-parse-string body :object-type 'alist :array-type 'list)
+                                   '(data repository))))
+         (cl-loop for key in batch for i from 0
+                  for timeline = (alist-get 'timelineItems (alist-get (intern (format "p%d" i)) data))
+                  do (unless (consp timeline)
+                       (user-error "Missing timeline for PR #%d" (car key)))
+                  (puthash key (pr-review--feedback-result timeline) pr-review--feedback-cache))
+         (funcall resume))))))
+
+(defun pr-review--feedback-result (timeline)
+  "Return t for feedback, nil for none, or a cursor for older items."
+  (or (and (seq-some #'pr-review--my-feedback-p (alist-get 'nodes timeline)) t)
+      (let ((info (alist-get 'pageInfo timeline)))
+        (when (eq t (alist-get 'hasPreviousPage info))
+          (alist-get 'startCursor info)))))
+
+(defun pr-review--feedback-lookup (pr)
+  "Return t, nil, or the first missing (PR number . cursor) for PR."
+  (let ((number (alist-get 'number pr))
+        (result (pr-review--feedback-result (alist-get 'timelineItems pr))) seen)
+    (while (stringp result)
+      (when (member result seen) (user-error "Repeated timeline cursor for PR #%d" number))
+      (push result seen)
+      (let ((key (cons number result)))
+        (setq result (gethash key pr-review--feedback-cache key))))
+    result))
 
 (defun pr-review--list-cancel-request ()
-  (setq pr-review--list-refreshing nil)
+  (setq pr-review--list-refreshing nil pr-review--list-pending nil)
   (when pr-review--list-process
     (let ((process pr-review--list-process))
       (setq pr-review--list-process nil)
       (delete-process process)
-      (force-mode-line-update))))
+      (pr-review--update-loading))))
 
 (defun pr-review--list-clear-preview ()
   (when pr-review--list-preview
     (setq pr-review--list-preview nil)
-    (tabulated-list-print t)))
+    (pr-review--list-print)))
 
 (defun pr-review--list-request (args matches callback)
   "Run a GitHub batch request in the background and pass its stdout to CALLBACK."
@@ -274,46 +375,95 @@ nil when the process cannot be started."
                        (funcall callback (pr-review--async-output result))
                      (error
                       (let ((operation (if pr-review--list-refreshing
-                                           "PR list refresh" "PR author filter")))
-                        (setq pr-review--list-refreshing nil)
-                        (pr-review--list-clear-preview)
+                                           "PR list refresh" "PR filter")))
+                        (setq pr-review--list-refreshing nil pr-review--list-pending nil
+                              pr-review--list-preview nil)
+                        (pr-review--list-print)
                         (message "%s failed: %s" operation (error-message-string err)))))
-                   (force-mode-line-update)))))))
+                   (pr-review--update-loading)))))))
     (unless finished
       (process-put process 'pr-review-matches matches)
       (setq pr-review--list-process process)
       (add-hook 'kill-buffer-hook #'pr-review--list-cancel-request nil t)
       (add-hook 'change-major-mode-hook #'pr-review--list-cancel-request nil t)
-      (force-mode-line-update))))
+      (pr-review--update-loading))))
 
 (cl-defun pr-review--list-refresh (&optional (state pr-review--list-state)
                                             (oldest pr-review--list-oldest-first)
                                             (cursors pr-review--list-cursors)
-                                            (filter pr-review--list-filter) async)
+                                            (filter pr-review--list-filter) refreshing)
   "Fetch up to 100 matching PRs starting after the first of CURSORS."
-  (pr-review--list-cancel-request)
-  (pr-review--list-clear-preview)
-  (pcase-let* ((`(,host ,owner ,repo) (or pr-review--list-repo (pr-review--list-repository)))
-               (filter (unless (and (eq (car filter) 'my-feedback) (not (equal state "open"))) filter))
+  (when (and (eq (car filter) 'my-feedback) (not (equal state "open")))
+    (setq filter nil))
+  (let ((key (list pr-review--list-context state oldest cursors filter)))
+    (unless (and (not refreshing) pr-review--list-process (equal key pr-review--list-pending))
+      (pr-review--list-cancel-request)
+      (pr-review--list-clear-preview)
+      (setq pr-review--list-pending key)
+      (if pr-review--list-repo
+          (pr-review--list-fetch key refreshing)
+        (setq pr-review--list-refreshing t)
+        (pr-review--list-request
+         (cdr (pr-review--list-repository-command)) 0
+         (lambda (body)
+           (setq pr-review--list-repo (pr-review--parse-list-repository body))
+           (when pr-review--list-context
+             (pr-review--list-remember pr-review--list-context pr-review--list-repo))
+           (pr-review--list-fetch key refreshing))))
+      (when (and pr-review--list-process (not pr-review--list-prs))
+        (pr-review--list-print)))))
+
+(cl-defun pr-review--list-fetch (key refreshing)
+  (pcase-let* ((`(,context ,state ,oldest ,cursors ,filter) key)
+               (page-key (cons pr-review--list-repo key))
+               (cached (and context (not refreshing) (cdr (assoc page-key pr-review--list-cache))))
+               (`(,host ,owner ,repo) pr-review--list-repo)
+               (incremental (and context (not (or filter refreshing cached))))
+               (batch (if incremental (min 50 (max 15 (window-body-height (get-buffer-window)))) 100))
                (`(,field . ,text) filter)
                (pattern (and text (regexp-quote text)))
-               (query (format "query($owner: String!, $repo: String!, $cursor: String) {
-  repository(owner: $owner, name: $repo) {
-    pullRequests(first: 100, after: $cursor, states: %s, orderBy: {field: CREATED_AT, direction: %s}) {
-      edges { cursor node { number title state isDraft createdAt author { login ... on User { name } } %s } }
-      pageInfo { hasNextPage endCursor }
-    }
-  }
-}" (if (equal state "open") "[OPEN]" "[CLOSED, MERGED]") (if oldest "ASC" "DESC")
-                   (if (eq field 'my-feedback) (pr-review--feedback-timeline 20) "")))
+               (search (memq field '(github-title login)))
                (cursor (car cursors))
                (count 0)
                (boundary nil)
                (prs nil))
+    (when cached
+      (pcase-let ((`(,timestamp ,rows ,next) cached))
+        (unless (and (eq rows pr-review--list-prs) rows)
+          (pr-review--list-display rows state oldest cursors filter next))
+        (when (< (- (float-time) timestamp) 60)
+          (setq pr-review--list-pending nil)
+          (cl-return-from pr-review--list-fetch nil))))
+    (when (or refreshing cached (not pr-review--feedback-cache))
+      (setq pr-review--feedback-cache (make-hash-table :test #'equal)))
     (cl-labels
-        ((args ()
-           (append (list "api" "graphql" "--hostname" host "-f" (concat "query=" query)
-                         "-f" (concat "owner=" owner) "-f" (concat "repo=" repo))
+        ((query ()
+           (if search
+               "query($search: String!, $cursor: String) {
+  search(type: ISSUE, query: $search, first: 100, after: $cursor) {
+    edges { cursor node { ... on PullRequest {
+      number title state isDraft createdAt author { login ... on User { name } }
+    } } } pageInfo { hasNextPage endCursor }
+  }
+}"
+             (format "query($owner: String!, $repo: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(first: %d, after: $cursor, states: %s, orderBy: {field: CREATED_AT, direction: %s}) {
+      edges { cursor node { number title state isDraft createdAt author { login ... on User { name } } %s } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}" batch
+                     (if (equal state "open") "[OPEN]" "[CLOSED, MERGED]") (if oldest "ASC" "DESC")
+                     (if (eq field 'my-feedback) (pr-review--feedback-timeline 20) ""))))
+         (args ()
+           (append (list "api" "graphql" "--hostname" host "-f" (concat "query=" (query)))
+                   (if search
+                       (list "-f" (format "search=repo:%s/%s is:pr is:%s sort:created-%s %s"
+                                          owner repo state (if oldest "asc" "desc")
+                                          (if (eq field 'login) (concat "author:" text)
+                                            (concat "in:title " (json-serialize text)))))
+                     (list "-f" (concat "owner=" owner) "-f" (concat "repo=" repo)))
                    (when cursor (list "-f" (concat "cursor=" cursor)))))
          (record (edge)
            ;; Look ahead one match so Next never leads to an empty filtered page.
@@ -323,87 +473,85 @@ nil when the process cannot be started."
              (when (= (cl-incf count) 100)
                (setq boundary (alist-get 'cursor edge)))
              nil))
-         (feedback (timeline number)
-           (catch 'result
-             (while timeline
-               (when (seq-some #'pr-review--my-feedback-p (alist-get 'nodes timeline))
-                 (throw 'result t))
-               (let ((args (pr-review--feedback-older-args timeline number host owner repo)))
-                 (when async (throw 'result args))
-                 (setq timeline (when args
-                                  (pr-review--parse-feedback-timeline
-                                   (apply #'pr-review--run "gh" args) number)))))))
-         (consume (body &optional done)
+         (consume (body done)
            (let* ((response (json-parse-string body :object-type 'alist :array-type 'list :null-object nil))
-                  (page (map-nested-elt response '(data repository pullRequests)))
+                  (page (map-nested-elt response (if search '(data search) '(data repository pullRequests))))
                   (info (alist-get 'pageInfo page))
                   (edges (alist-get 'edges page)))
              (unless info (user-error "GitHub did not return a pull request page"))
              (cl-labels
-                 ((complete (limit)
-                    (unless limit
-                      (setq cursor (when (eq t (alist-get 'hasNextPage info))
-                                     (alist-get 'endCursor info))))
-                    (let ((finished (or limit (not (and filter cursor)))))
-                      (if done (funcall done finished) finished)))
-                  (older (edge number args)
-                    (pr-review--list-request
-                     args count
-                     (lambda (output)
-                       (let ((match (feedback (pr-review--parse-feedback-timeline output number) number)))
-                         (cond ((consp match) (older edge number match))
-                               ((and match (record edge)) (complete t))
-                               (t (scan)))))))
-                  (scan ()
-                    (let ((case-fold-search t))
-                      (catch 'pause
-                        (while edges
-                          (let* ((edge (pop edges))
-                                 (pr (alist-get 'node edge))
-                                 (number (alist-get 'number pr))
-                                 (match (pcase field
-                                          ('author (let ((author (alist-get 'author pr)))
-                                                     (or (string-match-p pattern (pr-review--author-name author))
-                                                         (string-match-p pattern (or (alist-get 'login author) "")))))
-                                          ('title (string-match-p pattern (alist-get 'title pr)))
-                                          ('my-feedback (feedback (alist-get 'timelineItems pr) number))
-                                          (_ t))))
-                            (when (consp match) (throw 'pause (older edge number match)))
-                            (when (and match (record edge)) (throw 'pause (complete t)))))
-                        (complete nil)))))
+                 ((scan ()
+                    (let ((case-fold-search t) pending matched)
+                      (dolist (edge edges)
+                        (let* ((pr (alist-get 'node edge))
+                               (match
+                                (pcase field
+                                  ('author (let ((author (alist-get 'author pr)))
+                                             (or (string-match-p pattern (pr-review--author-name author))
+                                                 (string-match-p pattern (or (alist-get 'login author) "")))))
+                                  ('title (string-match-p pattern (alist-get 'title pr)))
+                                  ('my-feedback (pr-review--feedback-lookup pr))
+                                  (_ t))))
+                          (cond ((consp match) (push match pending))
+                                (match (push edge matched)))))
+                      ;; Commit in page order only after all older timelines resolve.
+                      (if pending
+                          (pr-review--feedback-batch host owner repo pending count #'scan)
+                        (let ((limit (seq-some #'record (nreverse matched))))
+                          (unless limit
+                            (setq cursor (when (eq t (alist-get 'hasNextPage info))
+                                           (alist-get 'endCursor info))))
+                          (funcall done (or limit search (not cursor)
+                                            (and (not filter) (not incremental)))))))))
                (scan))))
-         (finish ()
-           (setq pr-review--list-preview nil
-                 pr-review--list-prs (nreverse prs)
-                 pr-review--list-filter filter
-                 pr-review--list-state state
-                 pr-review--list-oldest-first oldest
-                 pr-review--list-repo (list host owner repo)
-                 pr-review--list-cursors cursors
-                 pr-review--list-next-cursor cursor))
          (receive (body)
            (let ((previous-count count))
              (consume body
                       (lambda (done)
                         (if done
-                            (progn (setq pr-review--list-refreshing nil)
-                                   (finish)
-                                   (tabulated-list-print t))
-                          (when (and (eq field 'author) (> count previous-count))
+                            (progn
+                              (setq pr-review--list-refreshing nil pr-review--list-pending nil
+                                    prs (nreverse prs))
+                              (when context
+                                (pr-review--list-remember page-key (list (float-time) prs cursor)))
+                              (pr-review--list-display prs state oldest cursors filter cursor))
+                          (when incremental
+                            (setq incremental nil batch (- 100 count)))
+                          (when (and (not cached) (not refreshing) (> count previous-count))
                             (setq pr-review--list-preview (list (reverse prs) state oldest cursors filter))
-                            (tabulated-list-print t))
+                            (pr-review--list-print))
                           (pr-review--list-request (args) count #'receive)))))))
-      (if (or async (eq field 'author))
-          (progn (setq pr-review--list-refreshing async)
-                 (pr-review--list-request (args) count #'receive))
-        (while (not (consume (apply #'pr-review--run "gh" (args)))))
-        (finish)))))
+      (setq pr-review--list-refreshing (or refreshing (not filter) (and cached t)))
+      (pr-review--list-request (args) count #'receive))))
 
 (defun pr-review--list-refresh-label ()
-  (cond (pr-review--list-refreshing " [Refreshing list…]")
+  (cond ((and pr-review--list-preview (not (nth 4 pr-review--list-preview)))
+         (format " [Loading… %d/100]" (length (car pr-review--list-preview))))
+        (pr-review--list-refreshing " [Refreshing list…]")
         (pr-review--list-process
-         (format " [Searching author… %d matches]"
+         (format " [Searching… %d matches]"
                  (process-get pr-review--list-process 'pr-review-matches)))))
+
+(defvar-local pr-review--loading-header nil)
+(defvar-local pr-review--header-was-local nil)
+
+(defun pr-review--update-loading ()
+  "Show pending work without inserting text into the user's buffer."
+  ;; A redraw or another mode may have replaced the header in the meantime.
+  (when (and pr-review--loading-header (eq header-line-format pr-review--loading-header))
+    (if pr-review--header-was-local
+        (setq header-line-format (nth 1 pr-review--loading-header))
+      (kill-local-variable 'header-line-format)))
+  (setq pr-review--loading-header nil)
+  (when-let* ((label (or (and pr-review--job (format " [%s]" (process-get pr-review--job 'pr-review-label)))
+                         (pr-review--list-loading-label)
+                         (and pr-review--list-process (or pr-review--list-prs pr-review--list-preview)
+                              (pr-review--list-refresh-label))
+                         (pr-review--status-refresh-label))))
+    (setq pr-review--header-was-local (local-variable-p 'header-line-format)
+          pr-review--loading-header (list "" header-line-format (propertize label 'face 'bold)))
+    (setq-local header-line-format pr-review--loading-header))
+  (force-mode-line-update))
 
 (defun pr-review--list-entries ()
   (pcase-let ((`(,prs ,state ,oldest ,cursors (,field . ,text))
@@ -423,21 +571,24 @@ nil when the process cannot be started."
     (unless (or prs pr-review--list-process)
       (message "No %s pull requests%s" state
                (if field " matching the filter on this page" "")))
-    (pr-review--fit-author-column
-     (mapcar (lambda (pr)
-               (let ((number (alist-get 'number pr)))
-                 (list number (vector (format "#%d" number)
-                                      (cond ((equal (alist-get 'state pr) "MERGED") "Merged")
-                                            ((equal state "closed") "Closed")
-                                            ((eq t (alist-get 'isDraft pr)) "Draft")
-                                            (t "Open"))
-                                      (pr-review--author-name (alist-get 'author pr))
-                                      (if-let* ((created (alist-get 'createdAt pr)))
-                                          (substring created 0 10)
-                                        "")
-                                      (replace-regexp-in-string "[[:cntrl:]]+" " "
-                                                                (alist-get 'title pr))))))
-             prs))))
+    (if (and (not prs) pr-review--list-process)
+        (let ((label (if pr-review--list-refreshing "Loading pull requests…" "Searching pull requests…")))
+          (list (list nil (vector "" "" "" "" (propertize label 'face 'bold)))))
+      (pr-review--fit-author-column
+       (mapcar (lambda (pr)
+                (let ((number (alist-get 'number pr)))
+                  (list number (vector (format "#%d" number)
+                                       (cond ((equal (alist-get 'state pr) "MERGED") "Merged")
+                                             ((equal state "closed") "Closed")
+                                             ((eq t (alist-get 'isDraft pr)) "Draft")
+                                             (t "Open"))
+                                       (pr-review--author-name (alist-get 'author pr))
+                                       (if-let* ((created (alist-get 'createdAt pr)))
+                                           (substring created 0 10)
+                                         "")
+                                       (replace-regexp-in-string "[[:cntrl:]]+" " "
+                                                                 (alist-get 'title pr))))))
+              prs)))))
 
 (defun pr-review--print-table-row (id columns)
   ;; Use ordinary spaces so padding scales with the text, not the frame font.
@@ -463,7 +614,8 @@ nil when the process cannot be started."
                 (concat (make-string (max 0 tabulated-list-padding) ?\s)
                         (mapconcat (pcase-lambda (`(,name ,width ,_))
                                      (concat name (make-string (max 0 (- width (length name))) ?\s)))
-                                   tabulated-list-format " "))))))
+                                   tabulated-list-format " ")))))
+  (pr-review--update-loading))
 
 (defun pr-review--fit-author-column (rows)
   "Fit the Author column to ROWS, up to 18 columns, and return ROWS."
@@ -503,8 +655,7 @@ nil when the process cannot be started."
   (when pr-review--list-process (user-error "Wait for the PR list request before changing pages"))
   (unless pr-review--list-next-cursor (user-error "No next PR page"))
   (pr-review--list-refresh pr-review--list-state pr-review--list-oldest-first
-                           (cons pr-review--list-next-cursor pr-review--list-cursors))
-  (tabulated-list-print))
+                           (cons pr-review--list-next-cursor pr-review--list-cursors)))
 
 (defun pr-review-list-previous-page ()
   "Fetch the previous page of PRs."
@@ -512,48 +663,54 @@ nil when the process cannot be started."
   (when pr-review--list-process (user-error "Wait for the PR list request before changing pages"))
   (unless (cdr pr-review--list-cursors) (user-error "Already on the first PR page"))
   (pr-review--list-refresh pr-review--list-state pr-review--list-oldest-first
-                           (cdr pr-review--list-cursors))
-  (tabulated-list-print))
+                           (cdr pr-review--list-cursors)))
 
 (defun pr-review-list-toggle-state ()
   "Switch between open and closed PRs, including merged PRs in Closed."
   (interactive nil pr-review-list-mode)
   (pr-review--list-refresh (if (equal pr-review--list-state "open") "closed" "open")
-                           pr-review--list-oldest-first '(nil))
-  (tabulated-list-print))
+                           pr-review--list-oldest-first '(nil)))
 
 (defun pr-review-list-filter (field &optional text)
-  "Filter by author or title containing TEXT, or select my-feedback or clear."
+  "Filter PRs by FIELD and TEXT.
+Use author or title for substrings, login or github-title for GitHub
+search, my-feedback for your comments and reviews, or clear to reset."
   (interactive
-   (let ((field (intern (completing-read "Filter by: " '("author" "title" "my-feedback" "clear")
+   (let ((field (intern (completing-read "Filter by: " '("author" "title" "github-title" "login" "my-feedback" "clear")
                                          nil t nil nil "title"))))
-     (list field (when (memq field '(author title))
+     (list field (when (memq field '(author title github-title login))
                    (read-string (format "Filter %s (blank clears): " field))))))
+  (when (and (eq field 'login) text (not (string-blank-p text)) (string-match-p "[^[:alnum:]_-]" text))
+    (user-error "Enter a GitHub login, not a search expression"))
   (let ((filter (cond ((eq field 'my-feedback) '(my-feedback))
-                      ((and text (memq field '(author title)) (not (string-blank-p text)))
+                      ((and text (memq field '(author title github-title login)) (not (string-blank-p text)))
                        (cons field text)))))
     (pr-review--list-refresh (if (eq field 'my-feedback) "open" pr-review--list-state)
-                             pr-review--list-oldest-first '(nil) filter))
-  (tabulated-list-print))
+                             pr-review--list-oldest-first '(nil) filter)))
 
 (defun pr-review-list-toggle-sort ()
   "Switch between newest and oldest PRs first by creation date."
   (interactive nil pr-review-list-mode)
-  (pr-review--list-refresh pr-review--list-state (not pr-review--list-oldest-first) '(nil))
-  (tabulated-list-print))
+  (pr-review--list-refresh pr-review--list-state (not pr-review--list-oldest-first) '(nil)))
 
 ;;;###autoload
 (defun pr-review-list ()
   "Browse GitHub PRs for the current clone, starting with open PRs."
   (interactive)
   (let* ((root (pr-review--root))
+         ;; Remote URLs may contain credentials.  Store only a fingerprint.
+         (context (list root (getenv "GH_REPO") (getenv "GH_HOST")
+                        (secure-hash 'sha256 (pr-review--git "remote" "-v"))))
          (buffer (get-buffer-create (format "*PR List: %s*" (abbreviate-file-name root)))))
-    (with-current-buffer buffer
-      (setq default-directory root)
-      (unless (derived-mode-p 'pr-review-list-mode)
-        (pr-review-list-mode))
-      (tabulated-list-revert))
-    (pop-to-buffer buffer)))
+    (pop-to-buffer buffer)
+    (unless (and (derived-mode-p 'pr-review-list-mode) (equal context pr-review--list-context))
+      (pr-review-list-mode)
+      (setq-local default-directory root)
+      (setq pr-review--list-context context
+            pr-review--list-repo (cdr (assoc context pr-review--list-cache)))
+      (let ((inhibit-read-only t)) (erase-buffer)))
+    (unless pr-review--list-process
+      (pr-review--list-refresh))))
 
 (defun pr-review--list-row-url ()
   (pcase-let ((`(,host ,owner ,repo) pr-review--list-repo)
@@ -569,16 +726,15 @@ nil when the process cannot be started."
          (snapshot (gethash key pr-review--reopen-cache)))
     (when snapshot
       (pcase-let ((`(,base ,head ,number ,pr) snapshot))
-        (if (or (pr-review--missing-p base) (pr-review--missing-p head))
-            (progn (remhash key pr-review--reopen-cache) nil)
-          (let ((buffer (get-buffer (pr-review--review-buffer-name url))))
-            (if (and buffer
-                     (with-current-buffer buffer
-                       (and (derived-mode-p 'pr-review-mode)
-                            (equal root default-directory)
-                            (equal head pr-review--head))))
-                buffer
-              (pr-review--render url root pr base head number))))))))
+        (let ((buffer (get-buffer (pr-review--review-buffer-name url))))
+          (cond ((and buffer (with-current-buffer buffer
+                               (and (derived-mode-p 'pr-review-mode)
+                                    (equal root default-directory)
+                                    (equal head pr-review--head))))
+                 buffer)
+                ((or (pr-review--missing-p base) (pr-review--missing-p head))
+                 (remhash key pr-review--reopen-cache) nil)
+                (t (pr-review--render url root pr base head number))))))))
 
 (defun pr-review-list-open ()
   "Open the PR on the current row, reusing its cached revisions until refreshed."
@@ -636,26 +792,22 @@ nil when the process cannot be started."
                              "--refmap=" "--" target)
                 refs)))))
 
-(defun pr-review--fetch (url number branch base head)
-  "Fetch missing BASE and HEAD commits without moving local refs."
-  (when-let* ((command (pr-review--fetch-command url number branch base head)))
-    (apply #'pr-review--git command)
-    (when (or (pr-review--missing-p base) (pr-review--missing-p head))
-      (user-error "PR revisions unavailable; try reopening the PR"))))
+(defconst pr-review--log-command
+  '("git" "--literal-pathspecs" "log" "--no-notes" "--no-show-signature"
+    "--no-color" "--format=%H%x00%as%x00%an%x00%s"))
 
-(defun pr-review--commit-rows (&rest args)
-  "Return tabulated commit rows for Git log ARGS."
+(defun pr-review--commit-rows (output)
+  "Parse formatted Git log OUTPUT into tabulated commit rows."
   (mapcar (lambda (line)
             (pcase-let ((`(,oid ,date ,author ,subject) (split-string line "\0")))
               (list oid (vector (substring oid 0 12) date author subject))))
-          (split-string (apply #'pr-review--git
-                               "--literal-pathspecs" "log" "--no-notes" "--no-show-signature"
-                               "--no-color" "--format=%H%x00%as%x00%an%x00%s" args)
-                        "\n" t)))
+          (split-string output "\n" t)))
 
 (defun pr-review--commits (base head)
   "Return tabulated rows for commits reachable from HEAD but not BASE."
-  (pr-review--commit-rows "--topo-order" "--reverse" (concat base ".." head) "--"))
+  (pr-review--commit-rows
+   (apply #'pr-review--run (append pr-review--log-command
+                                 (list "--topo-order" "--reverse" (concat base ".." head) "--")))))
 
 (defun pr-review--set-commit-columns (&optional rows)
   "Set up commit columns, fitting the Author column to ROWS."
@@ -685,11 +837,6 @@ nil when the process cannot be started."
   "Return the GitHub CLI command that reads URL's PR payload."
   (pcase-let ((`(,host ,repo ,number) (pr-review--url-parts url)))
     (list "gh" "api" (format "repos/%s/pulls/%s" repo number) "--hostname" host)))
-
-(defun pr-review--metadata (url)
-  ;; Older versions of `gh pr view --json' do not expose the base SHA.
-  (json-parse-string (apply #'pr-review--run (pr-review--metadata-command url))
-                     :object-type 'alist))
 
 (defun pr-review--review-args (url)
   (pcase-let* ((`(,host ,path ,number) (pr-review--url-parts url))
@@ -725,17 +872,19 @@ nil when the process cannot be started."
         (t "Unknown")))
 
 (defun pr-review--set-status (url status)
+  "Update loading feedback and, when non-nil, STATUS in all views of URL."
   (dolist (buffer (buffer-list))
     (when (buffer-live-p buffer) ; Cancelling a lookup can kill its output buffer.
       (with-current-buffer buffer
         (when (and (equal pr-review--url url)
                    (derived-mode-p 'pr-review-mode 'pr-review-diff-mode))
-          (pr-review--cancel-reviews)
-          (setq pr-review--status status)
-          (if (derived-mode-p 'pr-review-diff-mode)
-              (setq header-line-format (pr-review--status-header))
-            (setq mode-name (format "PR Review [%s]" status)))
-          (force-mode-line-update))))))
+          (when status
+            (pr-review--cancel-reviews)
+            (setq pr-review--status status)
+            (if (derived-mode-p 'pr-review-diff-mode)
+                (setq header-line-format (pr-review--status-header))
+              (setq mode-name (format "PR Review [%s]" status))))
+          (pr-review--update-loading))))))
 
 (defun pr-review--cancel-reviews ()
   (when pr-review--review-process
@@ -769,11 +918,12 @@ nil when the process cannot be started."
                      (kill-buffer output))))))
       (file-error
        (kill-buffer output)
-       (pr-review--set-status url (pr-review--open-status nil))))))
+       (pr-review--set-status url (pr-review--open-status nil))))
+    (pr-review--update-loading)))
 
 (defun pr-review--status-refresh-label ()
-  (when (gethash pr-review--url pr-review--status-refreshes)
-    " [Refreshing PR status…]"))
+  (cond ((gethash pr-review--url pr-review--status-refreshes) " [Refreshing PR status…]")
+        (pr-review--review-process " [Loading PR status…]")))
 
 (defun pr-review--invalidate-reopens (&optional url root)
   (maphash (lambda (key _snapshot)
@@ -786,11 +936,10 @@ nil when the process cannot be started."
   (unless (gethash url pr-review--status-refreshes)
     (pr-review--invalidate-reopens url)
     (puthash url t pr-review--status-refreshes)
-    (force-mode-line-update t)
+    (pr-review--set-status url nil)
     (cl-labels ((finish (&optional status)
                   (remhash url pr-review--status-refreshes)
-                  (when status (pr-review--set-status url status))
-                  (force-mode-line-update t)))
+                  (pr-review--set-status url status)))
       (pr-review--async-command
        "pr-review-refresh" (pr-review--metadata-command url)
        (lambda (result)
@@ -810,18 +959,8 @@ nil when the process cannot be started."
 (defun pr-review--refresh-list ()
   (pr-review--list-cancel-open)
   (pr-review--invalidate-reopens nil default-directory)
-  (cl-labels ((refresh ()
-                (pr-review--list-refresh pr-review--list-state pr-review--list-oldest-first
-                                         pr-review--list-cursors pr-review--list-filter t)))
-    (if pr-review--list-repo
-        (refresh)
-      (pr-review--list-cancel-request)
-      (setq pr-review--list-refreshing t)
-      (pr-review--list-request
-       (cdr (pr-review--list-repository-command)) 0
-       (lambda (body)
-         (setq pr-review--list-repo (pr-review--parse-list-repository body))
-         (refresh))))))
+  (pr-review--list-refresh pr-review--list-state pr-review--list-oldest-first
+                           pr-review--list-cursors pr-review--list-filter t))
 
 (defun pr-review-refresh ()
   "Refresh the current list page or PR status in the background.
@@ -839,11 +978,13 @@ In a PR review, keep the commit snapshots and inline drafts intact."
   (interactive (list (read-number "Pull request number: ")))
   (unless (and (integerp number) (> number 0))
     (user-error "Enter a positive PR number"))
-  (let* ((default-directory (pr-review--root))
-         (view (json-parse-string
-                (pr-review--run "gh" "pr" "view" (number-to-string number) "--json" "url")
-                :object-type 'alist)))
-    (pr-review--open (alist-get 'url view))))
+  (let ((default-directory (pr-review--root)))
+    (pr-review--list-cancel-open)
+    (pr-review--background
+     (format "Loading PR #%d…" number)
+     (list "gh" "pr" "view" (number-to-string number) "--json" "url")
+     (lambda (body)
+       (pr-review--list-open-async (alist-get 'url (json-parse-string body :object-type 'alist)))))))
 
 ;;;###autoload
 (defun pr-review-at-point ()
@@ -854,44 +995,49 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
   (let* ((default-directory (file-name-directory buffer-file-name))
          (default-directory (pr-review--root))
          (path (file-relative-name buffer-file-name))
-         (commit
-          (save-restriction
-            (widen)
-            (when (= (line-beginning-position) (point-max))
-              (user-error "No file line at point"))
-            (let ((range (format "%d,+1" (line-number-at-pos)))
-                  (contents (make-temp-file "pr-review-blame-")))
-              (unwind-protect
-                  (progn
-                    (write-region nil nil contents nil 'silent)
-                    (let ((blame (pr-review--git "blame" "--porcelain" "--contents" contents
-                                                 "-L" range "--" path)))
-                      (unless (string-match "\\`\\([[:xdigit:]]+\\) " blame)
-                        (user-error "Git did not identify a commit for this line"))
-                      (match-string 1 blame)))
-                (delete-file contents))))))
-    (when (string-match-p "\\`0+\\'" commit)
-      (user-error "This line has uncommitted changes"))
-    (pr-review--open (pr-review--pr-for-commit commit))))
+         (input (or (buffer-modified-p) (not (verify-visited-file-modtime (current-buffer))))))
+    (save-restriction
+      (widen)
+      (when (= (line-beginning-position) (point-max)) (user-error "No file line at point"))
+      (pr-review--list-cancel-open)
+      (pr-review--background
+       "Loading line history…"
+       (append '("git" "blame" "--porcelain") (when input '("--contents" "-"))
+               (list "-L" (format "%d,+1" (line-number-at-pos)) "--" path))
+       (lambda (blame)
+         (unless (string-match "\\`\\([[:xdigit:]]+\\) " blame)
+           (user-error "Git did not identify a commit for this line"))
+         (let ((commit (match-string 1 blame)))
+           (when (string-match-p "\\`0+\\'" commit)
+             (user-error "This line has uncommitted changes"))
+           (pr-review--pr-for-commit commit #'pr-review--list-open-async)))
+       input))))
 
-(defun pr-review--pr-for-commit (commit)
-  "Return a GitHub PR URL for COMMIT, prompting when there is more than one."
-  (pcase-let* ((`(,host ,owner ,repo) (pr-review--list-repository))
-               (urls (delete-dups
-                      (split-string
-                       (pr-review--run "gh" "api" "--hostname" host "--paginate"
-                                       (format "repos/%s/%s/commits/%s/pulls" owner repo commit)
-                                       "--jq" ".[].html_url")))))
-    (cond ((null urls) (user-error "GitHub found no PR for commit %s" commit))
-          ((cdr urls) (completing-read "Pull request for this commit: " urls nil t))
-          (t (car urls)))))
+(defun pr-review--pr-for-commit (commit callback)
+  "Pass the PR URL for COMMIT to CALLBACK, prompting for multiple PRs."
+  (pr-review--list-repository
+   (pcase-lambda (`(,host ,owner ,repo))
+     (pr-review--background
+      "Loading pull requests…"
+      (list "gh" "api" "--hostname" host "--paginate"
+            (format "repos/%s/%s/commits/%s/pulls" owner repo commit) "--jq" ".[].html_url")
+      (lambda (body)
+        (let ((urls (delete-dups (split-string body))))
+          (unless urls (user-error "GitHub found no PR for commit %s" commit))
+          (funcall callback (if (cdr urls)
+                                (completing-read "Pull request for this commit: " urls nil t)
+                              (car urls)))))))))
 
 (defvar-local pr-review--history-path nil)
+(defvar-local pr-review--history-tip nil)
+(defvar-local pr-review--history-more nil)
+(defconst pr-review--history-page-size 200)
 
 (defvar-keymap pr-review-history-mode-map
   :parent tabulated-list-mode-map
   "n" #'next-line
   "p" #'previous-line
+  "C-c n" #'pr-review-history-next-page
   "RET" #'pr-review-history-commit
   "C-c C-o" #'pr-review-visit
   "q" #'quit-window)
@@ -920,18 +1066,42 @@ without following it across renames.  Press RET to see a commit's patch."
                         (unless directory (file-name-nondirectory file)))
                 root))
          (default-directory root)
-         (rows (pr-review--commit-rows "--topo-order" "--full-history" "--simplify-merges"
-                                       "--no-follow" "HEAD" "--" path)))
-    (unless rows (user-error "No committed changes for %s" file))
-    (let ((buffer (get-buffer-create (format "*Git History: %s*" file))))
-      (with-current-buffer buffer
-        (pr-review-history-mode)
-        (setq default-directory root
-              pr-review--history-path path
-              tabulated-list-entries rows)
-        (pr-review--set-commit-columns rows)
-        (tabulated-list-print))
-      (pop-to-buffer buffer))))
+         (tip (string-trim (pr-review--git "rev-parse" "--verify" "HEAD"))))
+    (pr-review--history-page path tip 0 file)))
+
+(defun pr-review-history-next-page ()
+  "Append the next page of commits from the same history snapshot."
+  (interactive nil pr-review-history-mode)
+  (unless pr-review--history-more (user-error "No more history"))
+  (pr-review--history-page pr-review--history-path pr-review--history-tip
+                           (length tabulated-list-entries)))
+
+(defun pr-review--history-page (path tip offset &optional file)
+  "Load PATH history at TIP, opening FILE's table or appending at OFFSET."
+  (let ((root default-directory) (limit pr-review--history-page-size))
+    (pr-review--background
+     (if file "Loading history…" "Loading more commits…")
+     (append pr-review--log-command
+             (list "--topo-order" "--full-history" "--simplify-merges" "--no-follow"
+                   (format "--max-count=%d" (1+ limit)) (format "--skip=%d" offset)
+                   tip "--" path))
+     (lambda (body)
+       (let ((rows (pr-review--commit-rows body)))
+         (unless rows (user-error "No committed changes for %s" (or file path)))
+         (when file
+           (pop-to-buffer (get-buffer-create (format "*Git History: %s*" file)))
+           (pr-review-history-mode)
+           (setq default-directory root pr-review--history-path path pr-review--history-tip tip))
+         (let ((old-format tabulated-list-format) (page (seq-take rows limit)))
+           (setq pr-review--history-more (> (length rows) limit)
+                 mode-line-process (when pr-review--history-more " [C-c n: more]")
+                 tabulated-list-entries (nconc tabulated-list-entries page))
+           (pr-review--set-commit-columns tabulated-list-entries)
+           (if (or file (not (equal old-format tabulated-list-format)))
+               (tabulated-list-print (not file))
+             (save-excursion
+               (goto-char (point-max))
+               (dolist (row page) (apply tabulated-list-printer row))))))))))
 
 (defvar-keymap pr-review-history-diff-mode-map
   :parent diff-mode-map
@@ -952,32 +1122,19 @@ without following it across renames.  Press RET to see a commit's patch."
 
 (defun pr-review--history-patch (commit &optional first)
   "Show the path-limited patch for COMMIT or the inclusive range FIRST to COMMIT."
-  (let* ((root default-directory)
-         (parent (when first
+  (let* ((parent (when first
                    (cadr (split-string (pr-review--git "rev-list" "--parents" "-n" "1" first)))))
          (args (if first
                    (list (or parent (string-trim (pr-review--git "hash-object" "-t" "tree" "--stdin")))
                          commit)
-                 (list "-m" "--format=medium" "--no-notes" "--no-show-signature" commit)))
-         (patch (apply #'pr-review--git "-c" "core.quotePath=false" "--literal-pathspecs"
-                       (if first "diff" "show") "--patch"
-                       "--no-color" "--no-ext-diff" "--no-textconv" "--no-relative"
-                       "--src-prefix=a/" "--dst-prefix=b/"
-                       (append args (list "--" pr-review--history-path)))))
-    (if (string-empty-p patch)
-        (message "No changes to %s between these revisions" pr-review--history-path)
-      (let ((buffer (get-buffer-create (concat (buffer-name) " diff"))))
-        (with-current-buffer buffer
-          (let ((inhibit-read-only t))
-            (erase-buffer)
-            (insert patch))
-          (setq default-directory root)
-          (pr-review-history-diff-mode)
-          (setq pr-review--diff-commit commit
-                pr-review--diff-range (when (and first (not (equal first commit)))
-                                        (cons parent commit)))
-          (goto-char (point-min)))
-        (pop-to-buffer buffer)))))
+                 (list "-m" "--format=medium" "--no-notes" "--no-show-signature" commit))))
+    (pr-review--show-patch
+     (if first "diff" "show") (append args (list "--" pr-review--history-path))
+     (lambda ()
+       (pr-review-history-diff-mode)
+       (setq pr-review--diff-commit commit
+             pr-review--diff-range (when (and first (not (equal first commit)))
+                                     (cons parent commit)))))))
 
 (defun pr-review-history-commit ()
   "Show the selected commit's patch for the history path."
@@ -1034,14 +1191,6 @@ without following it across renames.  Press RET to see a commit's patch."
              pr-review--reopen-cache)
     buffer))
 
-(defun pr-review--open (url)
-  "Open the PR at URL with `default-directory' set to the repository root."
-  (let ((root default-directory)
-        (pr (pr-review--metadata url)))
-    (pcase-let ((`(,base ,head ,base-ref ,number) (pr-review--pr-revisions url pr)))
-      (pr-review--fetch url number base-ref base head)
-      (pop-to-buffer (pr-review--render url root pr base head number)))))
-
 (defun pr-review--list-open-request-active-p (request)
   "Return non-nil while REQUEST is the list's current open request."
   (let ((origin (pr-review--list-open-request-origin request)))
@@ -1056,14 +1205,14 @@ without following it across renames.  Press RET to see a commit's patch."
       (let ((process (pr-review--list-open-request-process request)))
         (when (process-live-p process)
           (delete-process process)))
-      (force-mode-line-update))))
+      (pr-review--update-loading))))
 
 (defun pr-review--list-open-fail (request diagnostic)
   "Stop waiting for REQUEST and report DIAGNOSTIC."
   (when (pr-review--list-open-request-active-p request)
     (with-current-buffer (pr-review--list-open-request-origin request)
       (setq pr-review--list-open-request nil)
-      (force-mode-line-update))
+      (pr-review--update-loading))
     (message "Could not open PR #%d: %s"
              (pr-review--list-open-request-number request)
              (if (string-empty-p (or diagnostic "")) "request failed" diagnostic))))
@@ -1078,7 +1227,7 @@ without following it across renames.  Press RET to see a commit's patch."
           (when (pr-review--list-open-request-active-p request)
             (with-current-buffer (pr-review--list-open-request-origin request)
               (setq pr-review--list-open-request nil)
-              (force-mode-line-update))
+              (pr-review--update-loading))
             (pop-to-buffer buffer)))
       (quit (pr-review--list-open-fail request "cancelled"))
       (error (pr-review--list-open-fail request (error-message-string err))))))
@@ -1154,7 +1303,7 @@ without following it across renames.  Press RET to see a commit's patch."
     (setq pr-review--list-open-request request)
     (add-hook 'kill-buffer-hook #'pr-review--list-cancel-open nil t)
     (add-hook 'change-major-mode-hook #'pr-review--list-cancel-open nil t)
-    (force-mode-line-update)
+    (pr-review--update-loading)
     (condition-case err
         (pr-review--list-open-metadata request url)
       (error (pr-review--list-open-fail request (error-message-string err))))))
@@ -1165,18 +1314,15 @@ In Dired history, look up the PR for the selected commit or the newest
 commit in the displayed range."
   (interactive nil pr-review-list-mode pr-review-mode pr-review-diff-mode
                pr-review-history-mode pr-review-history-diff-mode)
-  (let ((url
-         (cond
-          ((derived-mode-p 'pr-review-list-mode)
-           (pr-review--list-row-url))
+  (cl-labels ((visit (url) (pr-review--url-parts url) (browse-url url)))
+    (cond ((derived-mode-p 'pr-review-list-mode) (visit (pr-review--list-row-url)))
           ((derived-mode-p 'pr-review-history-mode 'pr-review-history-diff-mode)
            (pr-review--pr-for-commit
-            (or (tabulated-list-get-id) pr-review--diff-commit (user-error "No commit to visit"))))
+            (or (tabulated-list-get-id) pr-review--diff-commit (user-error "No commit to visit"))
+            #'visit))
           ((derived-mode-p 'pr-review-mode 'pr-review-diff-mode)
-           (or pr-review--url (user-error "Open a pull request first")))
+           (visit (or pr-review--url (user-error "Open a pull request first"))))
           (t (user-error "Open a PR list, commit list, or unified diff first")))))
-    (pr-review--url-parts url)
-    (browse-url url)))
 
 (defun pr-review--compare-url-path (range)
   (pcase-let ((`(,old . ,new) range))
@@ -1197,8 +1343,7 @@ Jump to the line when possible.  Ranges open at the file header."
                       (concat (if history "/commit/" "/commits/") pr-review--diff-commit))
                      (history (user-error "Open a commit diff from Dired history first"))
                      (t "/files")))
-         (base (if history
-                   (apply #'format "https://%s/%s/%s" (pr-review--list-repository))
+         (base (unless history
                  (pcase-let ((`(,host ,repo ,_) (pr-review--url-parts pr-review--url)))
                    (if pr-review--diff-range (format "https://%s/%s" host repo) pr-review--url))))
          (anchor (unless pr-review--diff-range (pr-review--line-anchor))))
@@ -1206,11 +1351,15 @@ Jump to the line when possible.  Ranges open at the file header."
     (when (and history anchor
                (cddr (split-string (pr-review--git "rev-list" "--parents" "-n" "1" pr-review--diff-commit))))
       (setq anchor nil))
-    (browse-url (concat base page "#diff-"
-                        (secure-hash 'sha256 (encode-coding-string path 'utf-8-unix))
-                        (when anchor
-                          (format "%s%d" (if (equal (nth 1 anchor) "LEFT") "L" "R")
-                                  (nth 2 anchor)))))))
+    (let ((suffix (concat page "#diff-"
+                          (secure-hash 'sha256 (encode-coding-string path 'utf-8-unix))
+                          (when anchor
+                            (format "%s%d" (if (equal (nth 1 anchor) "LEFT") "L" "R")
+                                    (nth 2 anchor))))))
+      (if history
+          (pr-review--list-repository
+           (lambda (repo) (browse-url (concat (apply #'format "https://%s/%s/%s" repo) suffix))))
+        (browse-url (concat base suffix))))))
 
 (defun pr-review--post-review (host repo number payload)
   (let ((file (make-temp-file "pr-review-body-"))
@@ -1304,19 +1453,17 @@ In Dired history, limit the diff to the original file or directory."
   (let ((path (get-text-property (point) 'pr-review-path)))
     (if (and path (string-prefix-p "\"" path)) (read path) path)))
 
+(defvar-local pr-review--diff-files nil)
+
 (defun pr-review-jump-to-file ()
   "Jump to the first changed line for a file in the current unified diff.
 If the file has no changed lines, jump to its diff header instead."
   (interactive nil pr-review-diff-mode)
-  (let (files)
-    (save-excursion
-      (goto-char (point-min))
-      (while (re-search-forward "^diff --git " nil t)
-        (let ((start (match-beginning 0)))
-          (when-let* ((path (pr-review--diff-path-at-point)))
-            (push (cons path start) files)))))
+  (let ((files (if (buffer-narrowed-p)
+                   (seq-filter (lambda (entry) (<= (point-min) (cdr entry) (1- (point-max))))
+                               pr-review--diff-files)
+                 pr-review--diff-files)))
     (unless files (user-error "No changed files in this diff"))
-    (setq files (nreverse files))
     (let* ((completion-styles (append completion-styles '(substring)))
            (file (completing-read "Jump to changed file: " files nil t)))
       (when-let* ((target (cdr (assoc file files))))
@@ -1461,10 +1608,11 @@ If the file has no changed lines, jump to its diff header instead."
 ;; Install on reload too, for diff buffers that are already open.
 (keymap-set pr-review-diff-mode-map "C-c C-p" #'pr-review-jump-to-file)
 
-(defvar-local pr-review--diff-last-point nil)
+(defvar-local pr-review--diff-last-path nil)
 
 (defun pr-review--annotate-diff-paths ()
-  "Mark each Git patch section with its repository-relative path."
+  "Mark each Git patch section and index its header for file jumps."
+  (setq pr-review--diff-files nil)
   (save-excursion
     (goto-char (point-max))
     (let ((end (point))
@@ -1481,17 +1629,19 @@ If the file has no changed lines, jump to its diff header instead."
                             (when (re-search-forward "^\\(?:rename\\|copy\\) to \\(.+\\)$" end t)
                               (match-string-no-properties 1)))))))
             (when path
-              (put-text-property start end 'pr-review-path path))
+              (put-text-property start end 'pr-review-path path)
+              (when (derived-mode-p 'pr-review-diff-mode)
+                (push (cons (pr-review--diff-path-at-point) start) pr-review--diff-files)))
             (setq end start)))))))
 
 (defun pr-review--echo-diff-path ()
-  "Show the path at point in the echo area after moving."
-  (unless (equal (point) pr-review--diff-last-point)
-    (setq pr-review--diff-last-point (point))
-    (when-let* ((path (get-text-property (min (point) (max (point-min) (1- (point-max))))
-                                         'pr-review-path)))
-      (let ((message-log-max nil))
-        (message "%s" path)))))
+  "Echo the path only when crossing into another file."
+  (let ((path (get-text-property (min (point) (max (point-min) (1- (point-max))))
+                                 'pr-review-path)))
+    (unless (equal path pr-review--diff-last-path)
+      (setq pr-review--diff-last-path path)
+      (when path
+        (let ((message-log-max nil)) (message "%s" path))))))
 
 (define-derived-mode pr-review-diff-mode diff-mode "PR Diff"
   "Read a unified PR diff without applying hunks."
@@ -1505,38 +1655,44 @@ If the file has no changed lines, jump to its diff header instead."
 (defun pr-review--status-header ()
   (when pr-review--status (format " PR status: %s" pr-review--status)))
 
+(defun pr-review--show-patch (operation args initialize)
+  "Generate a Git patch in the background and INITIALIZE its display on success."
+  (let ((root default-directory) (name (concat (buffer-name) " diff")))
+    (pr-review--background
+     "Loading diff…"
+     (append (list "git" "-c" "core.quotePath=false" "--literal-pathspecs" operation
+                   "--patch" "--no-color" "--no-ext-diff" "--no-textconv" "--no-relative"
+                   "--src-prefix=a/" "--dst-prefix=b/") args)
+     (lambda (output)
+       (if (zerop (buffer-size output))
+           (message "No changes between these revisions")
+         (let ((buffer (get-buffer-create name)))
+           (with-current-buffer buffer
+             (let ((inhibit-read-only t) (buffer-undo-list t))
+               (erase-buffer)
+               (insert-buffer-substring output))
+             (setq default-directory root)
+             (funcall initialize)
+             (goto-char (point-min)))
+           (pop-to-buffer buffer))))
+     nil t)))
+
 (defun pr-review--compare (old new &optional whole-pr)
   (if pr-review--side-by-side
-      (pr-review--ediff old new)
-    (let ((patch (pr-review--git "-c" "core.quotePath=false"
-                                 "diff" "--patch" "--no-color" "--no-ext-diff"
-                                 "--no-textconv" "--find-renames" "--submodule=short"
-                                 "--src-prefix=a/" "--dst-prefix=b/" old new "--"))
-          (root default-directory)
-          (url pr-review--url)
-          (head pr-review--head)
-          (header (pr-review--status-header))
-          (drafts pr-review--drafts))
-      (if (string-empty-p patch)
-          (message "No changes between these revisions")
-        (let ((buffer (get-buffer-create (concat (buffer-name) " diff"))))
-          (with-current-buffer buffer
-            (let ((inhibit-read-only t))
-              (erase-buffer)
-              (insert patch)
-              (setq default-directory root)
-              (pr-review-diff-mode)
-              (setq header-line-format header
-                    pr-review--url url
-                    pr-review--head head
-                    pr-review--drafts drafts
-                    pr-review--whole-diff whole-pr
-                    pr-review--diff-commit (when (and (not whole-pr) (equal old (concat new "^1")))
-                                             new)
-                    pr-review--diff-range (unless (or whole-pr pr-review--diff-commit)
-                                            (cons old new)))
-              (goto-char (point-min))))
-          (pop-to-buffer buffer))))))
+      (progn (pr-review--cancel-job) (pr-review--ediff old new))
+    (let ((source (current-buffer)) (url pr-review--url)
+          (head pr-review--head) (drafts pr-review--drafts))
+      (pr-review--show-patch
+       "diff" (list "--find-renames" "--submodule=short" old new "--")
+       (lambda ()
+         (pr-review-diff-mode)
+         (setq header-line-format (with-current-buffer source (pr-review--status-header))
+               pr-review--url url pr-review--head head pr-review--drafts drafts
+               pr-review--whole-diff whole-pr
+               pr-review--diff-commit (when (and (not whole-pr) (equal old (concat new "^1"))) new)
+               pr-review--diff-range (unless (or whole-pr pr-review--diff-commit)
+                                       (cons old new)))
+         (pr-review--update-loading))))))
 
 (defun pr-review--files (old new)
   "Return an alist of file paths and Git statuses between OLD and NEW."
@@ -1619,6 +1775,7 @@ If the file has no changed lines, jump to its diff header instead."
     "q" #'quit-window)
   (evil-define-key* 'visual pr-review-mode-map "r" #'pr-review-range)
   (evil-define-key* '(normal motion) pr-review-history-mode-map
+    (kbd "C-c n") #'pr-review-history-next-page
     (kbd "RET") #'pr-review-history-commit
     "r" #'pr-review-range
     "q" #'quit-window)

@@ -47,6 +47,21 @@
                    ,@body)))))
        (delete-directory repo t))))
 
+(defmacro pr-review-test--with-sync-history (&rest body)
+  "Run Git history and patch callbacks inline for UI assertions in BODY."
+  (declare (indent 0) (debug t))
+  `(pr-review-test--with-history
+     (cl-letf (((symbol-function 'pr-review--background)
+                (lambda (_label command callback &optional _input as-buffer)
+                  (let ((body (apply #'pr-review--run command)))
+                    (if (not as-buffer) (funcall callback body)
+                      (let ((output (generate-new-buffer " *test-patch*")))
+                        (unwind-protect
+                            (progn (with-current-buffer output (insert body))
+                                   (funcall callback output))
+                          (kill-buffer output))))))))
+       ,@body)))
+
 (ert-deftest pr-review-at-point-finds-pr-for-committed-line-in-edited-buffer ()
   (pr-review-test--with-history
     (pr-review--git "checkout" "-q" "feature")
@@ -71,7 +86,19 @@
                                              "--jq" ".[].html_url")))
                         (cl-incf lookups)
                         (string-join urls "\n"))))))
-                ((symbol-function 'pr-review--open)
+                ((symbol-function 'pr-review--background)
+                 (lambda (_label command callback &optional input)
+                   (if input
+                       (let ((source (current-buffer)))
+                         (with-temp-buffer
+                           (let ((output (current-buffer)))
+                             (with-current-buffer source
+                               (should (zerop (apply #'call-process-region (point-min) (point-max)
+                                                     (car command) nil output nil (cdr command))))))
+                           (let ((body (buffer-string)))
+                             (with-current-buffer source (funcall callback body)))))
+                     (funcall callback (apply #'pr-review--run command)))))
+                ((symbol-function 'pr-review--list-open-async)
                  (lambda (selected) (setq opened selected))))
         (with-temp-buffer
           (setq buffer-file-name (expand-file-name "file.txt"))
@@ -101,7 +128,7 @@
           (should (= lookups 3)))))))
 
 (ert-deftest pr-review-dired-history-scopes-commits-and-patches-to-entry ()
-  (pr-review-test--with-history
+  (pr-review-test--with-sync-history
     (make-directory "src/nested" t)
     (write-region "selected content\n" nil "src/nested/file[1].txt")
     (write-region "unrelated content\n" nil "base.txt" t)
@@ -146,7 +173,7 @@
             (kill-buffer dired-buffer)))))))
 
 (ert-deftest pr-review-dired-history-reviews-an-inclusive-path-limited-range ()
-  (pr-review-test--with-history
+  (pr-review-test--with-sync-history
     (pr-review--git "checkout" "-q" "--detach" first)
     (let ((dired-buffer (dired-noselect repo)) history-buffer diff-buffer)
       (unwind-protect
@@ -183,7 +210,7 @@
             (let ((url "https://git.example.com/team/repo/pull/42") looked-up visited)
               (cl-letf (((symbol-function 'browse-url) (lambda (target &rest _) (push target visited)))
                         ((symbol-function 'pr-review--pr-for-commit)
-                         (lambda (commit) (push commit looked-up) url)))
+                         (lambda (commit callback) (push commit looked-up) (funcall callback url))))
                 (forward-line 1)
                 (call-interactively (key-binding (kbd "C-c C-o")))
                 (with-current-buffer diff-buffer
@@ -195,7 +222,7 @@
         (mapc #'kill-buffer (delq nil (list diff-buffer history-buffer dired-buffer)))))))
 
 (ert-deftest pr-review-visits-a-file-in-dired-commit-and-range-diffs ()
-  (pr-review-test--with-history
+  (pr-review-test--with-sync-history
     (pr-review--git "checkout" "-q" "--detach" first)
     (let ((path "é file.txt"))
       (write-region "start\n" nil path)
@@ -213,7 +240,7 @@
                 (setq history-buffer (current-buffer))
                 (cl-letf (((symbol-function 'browse-url) (lambda (target &rest _) (setq visited target)))
                           ((symbol-function 'pr-review--list-repository)
-                           (lambda () '("git.example.com" "team" "repo"))))
+                           (lambda (callback) (funcall callback '("git.example.com" "team" "repo")))))
                   (pr-review-history-commit)
                   (setq diff-buffer (current-buffer))
                   (should-error (pr-review-visit-change) :type 'user-error) ; Commit message, not a file.
@@ -355,7 +382,7 @@
           (if next "true" "false") (json-serialize (or next :null))))
 
 (ert-deftest pr-review-browses-and-opens-github-pr-without-checking-out ()
-  (pr-review-test--with-history
+  (pr-review-test--with-sync-history
     (let* ((clone (make-temp-file "pr-review-clone-" t))
            (url "https://github.example.com/example/pr-review-test/pull/42")
            (name (format "*PR Review: %s*" url))
@@ -543,7 +570,7 @@
         (should-error (pr-review-visit) :type 'user-error)))))
 
 (ert-deftest pr-review-opens-github-file-and-line-at-point ()
-  (pr-review-test--with-history
+  (pr-review-test--with-sync-history
     (save-window-excursion
       (with-temp-buffer
         (pr-review-mode)
@@ -591,20 +618,15 @@
 (ert-deftest pr-review-fetch-prefers-matching-ssh-remote ()
   (pr-review-test--with-history
     (let ((target "ssh://git@github.com/example/project.git")
-          (real-git (symbol-function 'pr-review--git))
-          fetch-args fetched)
+          fetch-args)
       (pr-review--git "remote" "add" "origin" "git@github.com:fork/project.git")
       (pr-review--git "remote" "set-url" "--push" "origin" "git@github.com:example/project.git")
       (should-not (pr-review--ssh-url "github.com" "example/project"))
       (pr-review--git "remote" "add" "upstream" target)
       (should (equal (pr-review--ssh-url "github.com" "EXAMPLE/PROJECT") target))
-      (cl-letf (((symbol-function 'pr-review--missing-p) (lambda (_) (not fetched)))
-                ((symbol-function 'pr-review--git)
-                 (lambda (&rest args)
-                   (if (equal (car args) "fetch")
-                       (setq fetch-args args fetched t)
-                     (apply real-git args)))))
-        (pr-review--fetch "https://github.com/example/project/pull/42" 42 "main" base head))
+      (cl-letf (((symbol-function 'pr-review--missing-p) (lambda (_) t)))
+        (setq fetch-args (pr-review--fetch-command
+                          "https://github.com/example/project/pull/42" 42 "main" base head)))
       (should (equal fetch-args
                      (list "fetch" "--no-tags" "--no-write-fetch-head" "--refmap="
                            "--" target "refs/heads/main" "refs/pull/42/head"))))))
@@ -670,7 +692,7 @@
             (should (evil-normal-state-p))))))))
 
 (ert-deftest pr-review-echoes-path-while-moving-through-unified-diff ()
-  (pr-review-test--with-history
+  (pr-review-test--with-sync-history
     (pr-review--git "checkout" "-q" "feature")
     (pr-review--git "config" "diff.noprefix" "true")
     (make-directory "new dir")
@@ -692,6 +714,7 @@
                       (goto-char (point-min))
                       (search-forward "+added")
                       (run-hooks 'post-command-hook)
+                      (backward-char)
                       (run-hooks 'post-command-hook)
                       (search-forward "rename to new dir/renamed.txt")
                       (run-hooks 'post-command-hook)
@@ -893,7 +916,7 @@
         (pr-review-submit)))))
 
 (ert-deftest pr-review-batches-inline-drafts-across-files-and-keeps-them-on-failure ()
-  (pr-review-test--with-history
+  (pr-review-test--with-sync-history
     (save-window-excursion
       (with-temp-buffer
         (pr-review-mode)
@@ -1064,7 +1087,9 @@
               (cl-letf (((symbol-function 'pr-review--run)
                          (lambda (&rest _)
                            (pr-review-test--page "[{\"number\":99,\"title\":\"Previous result\"}]"))))
-                (revert-buffer)
+                (cl-letf (((symbol-function 'pr-review--async-command)
+                           #'pr-review-test--synchronous-request))
+                  (revert-buffer))
                 (pr-review-list-filter 'author "ADA")
                 (should (= (tabulated-list-get-id (point-min)) 99))
                 (should (= (process-get pr-review--list-process 'pr-review-matches) 0))
@@ -1088,7 +1113,9 @@
                 (pr-review-list-filter 'author "ADA")
                 (release-batch)
                 (let ((obsolete pr-review--list-process))
-                  (pr-review-list-filter 'clear)
+                  (cl-letf (((symbol-function 'pr-review--async-command)
+                             #'pr-review-test--synchronous-request))
+                    (pr-review-list-filter 'clear))
                   (should-not (process-live-p obsolete)))
                 (should-not pr-review--list-process)
                 (should-not pr-review--list-preview)
@@ -1141,6 +1168,7 @@
                                  (push (list name command callback process) requests)
                                  process))))
                     (pr-review-list-open)
+                    (should (member " [Loading PR #42…]" header-line-format))
                     (should (equal (pr-review--list-loading-label)
                                    " [Loading PR #42…]"))
                     (should-not (get-buffer review-buffer))
@@ -1201,7 +1229,9 @@
               (cl-letf (((symbol-function 'pr-review--list-open-async)
                          (lambda (requested) (push requested requests))))
                 (save-window-excursion
-                  (pr-review-list-open)
+                  (cl-letf (((symbol-function 'pr-review--missing-p)
+                             (lambda (_) (ert-fail "Live review should not probe Git"))))
+                    (pr-review-list-open))
                   (should (eq (current-buffer) buffer)))
                 (kill-buffer buffer)
                 (save-window-excursion
@@ -1239,6 +1269,7 @@
             (pr-review-diff-mode)
             (setq pr-review--url url pr-review--status "Closed" pr-review--drafts drafts)
             (call-interactively (key-binding (kbd "g")))
+            (should (member " [Refreshing PR status…]" header-line-format))
             (should (pr-review--status-refresh-label)))
           (with-current-buffer review
             (should (pr-review--status-refresh-label))
@@ -1286,14 +1317,15 @@
                             (delete-process process)
                             (funcall callback (list :success t :output body)))))
               (call-interactively (key-binding (kbd "g")))
+              (should (member " [Refreshing list…]" header-line-format))
               (should (equal (pr-review--list-refresh-label) " [Refreshing list…]"))
               (should (= (tabulated-list-get-id (point-min)) 1))
               (deliver (pr-review-test--page
                         "[{\"number\":2,\"title\":\"Older feedback\",\"timelineItems\":{\"nodes\":[],\"pageInfo\":{\"hasPreviousPage\":true,\"startCursor\":\"older\"}}}]"))
-              (should (member "before=older" (caar jobs)))
+              (should (string-search "before: \"older\"" (nth 6 (caar jobs))))
               (should (pr-review--list-refresh-label))
               (should (= (tabulated-list-get-id (point-min)) 1))
-              (deliver "{\"data\":{\"repository\":{\"pullRequest\":{\"timelineItems\":{\"nodes\":[{\"viewerDidAuthor\":true,\"state\":\"COMMENTED\"}]}}}}}")
+              (deliver "{\"data\":{\"repository\":{\"p0\":{\"timelineItems\":{\"nodes\":[{\"viewerDidAuthor\":true,\"state\":\"COMMENTED\"}]}}}}}")
               (should-not (pr-review--list-refresh-label))
               (should (= (tabulated-list-get-id (point-min)) 2))))
         (dolist (process processes)
@@ -1521,12 +1553,15 @@
                                                   \"body\":\"\",\"comments\":{\"totalCount\":0}}]}},
                   {\"number\":4,\"state\":\"OPEN\",\"title\":\"Older feedback\",
                     \"timelineItems\":{\"nodes\":[],\"pageInfo\":{\"hasPreviousPage\":true,\"startCursor\":\"older\"}}}]"))
-      (cl-letf (((symbol-function 'pr-review--run)
+      (cl-letf (((symbol-function 'pr-review--list-request)
+                 (lambda (args _matches callback)
+                   (funcall callback (apply #'pr-review--run "gh" args))))
+                ((symbol-function 'pr-review--run)
                  (lambda (_program _command _endpoint _flag _host _field query &rest args)
-                   (cond ((member "before=older" args)
-                          (should (member "number=4" args))
+                   (cond ((string-search "before: \"older\"" query)
+                          (should (string-search "number: 4" query))
                           (push 'older-feedback requests)
-                          "{\"data\":{\"repository\":{\"pullRequest\":{\"timelineItems\":{
+                          "{\"data\":{\"repository\":{\"p0\":{\"timelineItems\":{
                             \"nodes\":[{\"viewerDidAuthor\":true,\"state\":\"CHANGES_REQUESTED\"}]}}}}}")
                          ((member "cursor=next" args)
                           (should (string-search "viewerDidAuthor" query))
@@ -1552,7 +1587,7 @@
         (pr-review-list-filter 'my-feedback)
         (pr-review-list-toggle-state)
         (should-not pr-review--list-filter)
-        (should (equal requests '(closed next-page older-feedback open
+        (should (equal requests '(closed next-page open
                                   open-unfiltered next-page older-feedback open)))))))
 
 (ert-deftest pr-review-list-counts-inline-comments-but-not-pending-reviews ()
@@ -1566,7 +1601,10 @@
     (pr-review-list-mode)
     (setq pr-review--list-repo '("github.com" "team" "repo"))
     (let (requests fail)
-      (cl-letf (((symbol-function 'pr-review--run)
+      (cl-letf (((symbol-function 'pr-review--list-request)
+                 (lambda (args _matches callback)
+                   (funcall callback (apply #'pr-review--run "gh" args))))
+                ((symbol-function 'pr-review--run)
                  (lambda (_program _command _endpoint _flag _host _field query &rest args)
                    (should (string-search "first: 100, after: $cursor" query))
                    (let ((cursor (seq-find (lambda (arg) (string-prefix-p "cursor=" arg)) args)))
@@ -1604,7 +1642,10 @@
     (let ((total 250)
           (matches (lambda (number) (/= (% number 3) 0)))
           fail starts)
-      (cl-letf (((symbol-function 'pr-review--run)
+      (cl-letf (((symbol-function 'pr-review--list-request)
+                 (lambda (args _matches callback)
+                   (funcall callback (apply #'pr-review--run "gh" args))))
+                ((symbol-function 'pr-review--run)
                  (lambda (_program _command _endpoint _flag _host _field _query &rest args)
                    (let* ((cursor (seq-find (lambda (arg) (string-prefix-p "cursor=item-" arg)) args))
                           (after (if cursor (string-to-number (substring cursor (length "cursor=item-"))) 0))
@@ -1664,6 +1705,7 @@
                     ("S" . pr-review-submit) ("q" . quit-window))
                    (pr-review-history-mode
                     ("j" . evil-next-line) ("k" . evil-previous-line)
+                    ("C-c n" . pr-review-history-next-page)
                     ("RET" . pr-review-history-commit) ("r" . pr-review-range) ("q" . quit-window)
                     ("C-c C-o" . pr-review-visit))
                    (pr-review-diff-mode
@@ -1685,5 +1727,251 @@
       (should (eq (key-binding (kbd "\\")) #'pr-review-plain-text-mode))
       (dolist (binding (cdr entry))
         (should (eq (key-binding (kbd (car binding))) (cdr binding)))))))
+
+(defun pr-review-test--wait (buffer)
+  (let ((deadline (+ (float-time) 5)))
+    (while (and (buffer-local-value 'pr-review--job buffer) (< (float-time) deadline))
+      (accept-process-output nil 0.01))
+    (should-not (buffer-local-value 'pr-review--job buffer))))
+
+(ert-deftest pr-review-pages-history-and-generates-patches-in-background ()
+  (pr-review-test--with-history
+    (let* ((pr-review--history-page-size 1)
+           (source (dired-noselect repo))
+           (file (expand-file-name "base.txt"))
+           (name (format "*Git History: %s*" file))
+           (diff (concat name " diff")))
+      (unwind-protect
+          (save-window-excursion
+            (write-region "next\n" nil file t)
+            (let ((tip (pr-review-test--commit "Another edit")))
+              (switch-to-buffer source)
+              (should (dired-goto-file file))
+              (pr-review-dired-history)
+              (should (member " [Loading history…]" header-line-format))
+              (should pr-review--job)
+              (pr-review-test--wait source)
+              (with-current-buffer name
+                (should (equal (mapcar #'car tabulated-list-entries) (list tip)))
+                (write-region "later\n" nil file t)
+                (pr-review-test--commit "Move HEAD")
+                (pr-review-history-next-page)
+                (should (member " [Loading more commits…]" header-line-format))
+                (pr-review-test--wait (current-buffer))
+                (should (equal (mapcar #'car tabulated-list-entries) (list tip base)))
+                (should-error (pr-review-history-next-page) :type 'user-error)
+                (goto-char (point-min))
+                (pr-review-history-commit)
+                (should (member " [Loading diff…]" header-line-format))
+                (should pr-review--job)
+                (pr-review-test--wait (current-buffer)))
+              (with-current-buffer diff
+                (should (string-search "+next" (buffer-string)))
+                (should-not (string-search "+later" (buffer-string))))))
+        (dolist (buffer (list source name diff))
+          (when (get-buffer buffer) (kill-buffer buffer)))))))
+
+(ert-deftest pr-review-github-search-pages-without-scanning-local-results ()
+  (with-temp-buffer
+    (pr-review-list-mode)
+    (setq pr-review--list-repo '("github.com" "team" "repo"))
+    (let (requests)
+      (cl-letf (((symbol-function 'pr-review--list-request)
+                 (lambda (args _matches callback)
+                   (push args requests)
+                   (funcall callback
+                            "{\"data\":{\"search\":{\"edges\":[{\"node\":{\"number\":1,\"title\":\"Fix\"}}],
+                              \"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"next\"}}}}"))))
+        (pr-review-list-filter 'github-title "fix")
+        (should (= (length requests) 1))
+        (should (member "search=repo:team/repo is:pr is:open sort:created-desc in:title \"fix\""
+                        (car requests)))
+        (should (= (tabulated-list-get-id (point-min)) 1))
+        (pr-review-list-next-page)
+        (should (member "cursor=next" (car requests)))
+        (pr-review-list-filter 'login "ada")
+        (should (member "search=repo:team/repo is:pr is:open sort:created-desc author:ada"
+                        (car requests)))
+        (should-error (pr-review-list-filter 'login "ada repo:other") :type 'user-error)))))
+
+(ert-deftest pr-review-batches-older-feedback-and-invalidates-cache-on-refresh ()
+  (with-temp-buffer
+    (pr-review-list-mode)
+    (setq pr-review--list-repo '("github.com" "team" "repo"))
+    (let ((page (pr-review-test--page
+                 (cl-loop for n from 1 to 60 collect
+                          `((number . ,n) (title . "Example")
+                            (timelineItems . ((nodes . [])
+                                              (pageInfo . ((hasPreviousPage . t)
+                                                           (startCursor . "older")))))))))
+          (batch (json-serialize
+                  `((data . ((repository . ,(cl-loop for i below 10 collect
+                                                     (cons (intern (format "p%d" i))
+                                                           '((timelineItems . ((nodes . [((viewerDidAuthor . t))]))))))))))))
+          (requests 0))
+      (cl-letf (((symbol-function 'pr-review--list-request)
+                 (lambda (args _matches callback)
+                   (cl-incf requests)
+                   (funcall callback (if (string-search "p9: pullRequest" (nth 5 args)) batch page)))))
+        (pr-review-list-filter 'my-feedback)
+        (should (= requests 7))
+        (should (equal (mapcar #'car (pr-review--list-entries)) (number-sequence 1 60)))
+        (pr-review-list-filter 'my-feedback)
+        (should (= requests 8))
+        (pr-review-refresh)
+        (should (= requests 15))))))
+
+(ert-deftest pr-review-real-blame-uses-edited-contents-and-disk ()
+  (pr-review-test--with-history
+    (pr-review--git "checkout" "-q" "feature")
+    (let ((source (find-file-noselect (expand-file-name "file.txt"))) commits)
+      (unwind-protect
+          (with-current-buffer source
+            (cl-letf (((symbol-function 'pr-review--pr-for-commit)
+                       (lambda (commit _callback) (push commit commits))))
+              (goto-char (point-min))
+              (forward-line 1)
+              (pr-review-at-point)
+              (pr-review-test--wait source)
+              (insert "unsaved\n")
+              (pr-review-at-point)
+              (pr-review-test--wait source)
+              (should (equal commits (list first first)))))
+        (with-current-buffer source (set-buffer-modified-p nil))
+        (kill-buffer source)))))
+
+(ert-deftest pr-review-superseded-job-cannot-publish-output ()
+  (with-temp-buffer
+    (let (outputs)
+      (pr-review--background "Loading history…" '("cat") (lambda (body) (push body outputs)))
+      (let ((obsolete pr-review--job))
+        (pr-review--background "Loading diff…" '("printf" "latest") (lambda (body) (push body outputs)))
+        (should-not (process-live-p obsolete))
+        (should (member " [Loading diff…]" header-line-format)))
+      (pr-review-test--wait (current-buffer))
+      (should-not pr-review--loading-header)
+      (should (equal outputs '("latest"))))))
+
+(ert-deftest pr-review-loading-preserves-source-and-restores-header ()
+  (with-temp-buffer
+    (insert "Source text")
+    (set-buffer-modified-p nil)
+    (let ((header '("" "Original header")))
+      (setq-local header-line-format header)
+      (pr-review--background "Loading history…" '("cat") #'ignore)
+      (should (member " [Loading history…]" header-line-format))
+      (pr-review--cancel-job)
+      (should (eq header-line-format header))
+      (pr-review--background "Loading diff…" '("false") #'ignore)
+      (pr-review-test--wait (current-buffer))
+      (should (eq header-line-format header))
+      (pr-review--background "Loading history…" '("cat") #'ignore)
+      (setq header-line-format "Updated elsewhere")
+      (pr-review--cancel-job)
+      (should (equal header-line-format "Updated elsewhere"))
+      (should-not (buffer-modified-p))
+      (should (equal (buffer-string) "Source text")))))
+
+(ert-deftest pr-review-initial-list-and-direct-open-return-before-gh ()
+  (pr-review-test--with-history
+    (let ((exec-path (cons repo exec-path))
+          (url "https://github.com/team/repo/pull/42") opened list-buffer)
+      (write-region "#!/bin/sh
+case $1 in
+ repo) echo '{\"url\":\"https://github.com/team/repo\",\"nameWithOwner\":\"team/repo\"}' ;;
+ api) cat page ;;
+ pr) echo '{\"url\":\"https://github.com/team/repo/pull/42\"}' ;;
+esac\n" nil "gh" nil 'silent)
+      (set-file-modes "gh" #o700)
+      (write-region (pr-review-test--page '(((number . 42) (title . "Initial"))))
+                    nil "page" nil 'silent)
+      (unwind-protect
+          (save-window-excursion
+            (pr-review-list)
+            (setq list-buffer (current-buffer))
+            (should pr-review--list-process)
+            (let ((deadline (+ (float-time) 5)))
+              (while (and pr-review--list-process (< (float-time) deadline))
+                (accept-process-output nil 0.01)))
+            (should (= (tabulated-list-get-id (point-min)) 42))
+            (cl-letf (((symbol-function 'pr-review--list-open-async)
+                       (lambda (selected) (setq opened selected))))
+              (pr-review 42)
+              (should (member " [Loading PR #42…]" header-line-format))
+              (should pr-review--job)
+              (should-not opened)
+              (pr-review-test--wait list-buffer)
+              (should (equal opened url))))
+        (when list-buffer (kill-buffer list-buffer))))))
+
+(ert-deftest pr-review-list-streams-and-caches-only-complete-pages ()
+  (pr-review-test--with-history
+    (let ((pr-review--list-cache nil) buffer command callback (calls 0))
+      (cl-letf (((symbol-function 'pr-review--async-command)
+                 (lambda (name args done)
+                   (cl-incf calls)
+                   (setq command args callback done)
+                   (make-pipe-process :name name :noquery t))))
+        (cl-labels ((deliver (body)
+                      (delete-process pr-review--list-process)
+                      (funcall callback (if body (list :success t :output body)
+                                          '(:diagnostic "offline"))))
+                    (page (start end &optional next)
+                      (pr-review-test--page
+                       (cl-loop for n from start to end collect `((number . ,n) (title . "Example"))) next)))
+          (unwind-protect
+              (save-window-excursion
+                (pr-review-list)
+                (setq buffer (current-buffer))
+                (should (string-search "Loading pull requests" (buffer-string)))
+                (should-not (tabulated-list-get-id))
+                (pr-review-list)
+                (should (= calls 1))
+                (deliver "{\"url\":\"https://github.com/team/repo\",\"nameWithOwner\":\"team/repo\"}")
+                (let ((size (min 50 (max 15 (window-body-height)))))
+                  (should (string-search (format "first: %d," size) (nth 6 command)))
+                  (deliver (page 1 size "more"))
+                  (should (string-search (format "first: %d," (- 100 size)) (nth 6 command)))
+                  (should (member "cursor=more" command))
+                  (should (equal (pr-review--list-refresh-label) (format " [Loading… %d/100]" size)))
+                  (should-error (pr-review-list-next-page) :type 'user-error)
+                  (goto-char (point-min))
+                  (forward-line 3)
+                  (set-window-start nil (line-beginning-position 0))
+                  (deliver (page (1+ size) 100 "next"))
+                  (should (= (tabulated-list-get-id) 4))
+                  (should (= (tabulated-list-get-id (window-start)) 3)))
+                (should (= (length pr-review--list-prs) 100))
+                (pr-review-list-next-page)
+                (deliver (page 101 115 "partial"))
+                (should (= (tabulated-list-get-id (point-min)) 101))
+                (deliver nil)
+                (should (= (tabulated-list-get-id (point-min)) 1))
+                (should (= (length pr-review--list-cache) 2))
+                (kill-buffer buffer)
+                (let ((default-directory repo)) (pr-review-list))
+                (setq buffer (current-buffer))
+                (should (= calls 5))
+                (should (equal pr-review--list-next-cursor "next"))
+                (should (= (tabulated-list-get-id (point-min)) 1))
+                ;; Age the complete page, not the repository resolution.
+                (setf (cadar pr-review--list-cache) (- (float-time) 61))
+                (pr-review-list)
+                (should (= calls 6))
+                (should (string-search "first: 100," (nth 6 command)))
+                (should (= (tabulated-list-get-id (point-min)) 1))
+                (deliver nil)
+                (should (= (tabulated-list-get-id (point-min)) 1))
+                (pr-review-refresh)
+                (deliver (page 2 4))
+                (pr-review-refresh)
+                (should (= calls 8))
+                (deliver (page 3 5))
+                (should (= (tabulated-list-get-id (point-min)) 3))
+                (pr-review--git "remote" "add" "origin" "https://github.com/team/other.git")
+                (pr-review-list)
+                (should (equal (cadr command) "repo"))
+                (should-not (tabulated-list-get-id (point-min))))
+            (when (buffer-live-p buffer) (kill-buffer buffer))))))))
 
 ;;; pr-review-test.el ends here

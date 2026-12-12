@@ -13,15 +13,19 @@ Install `pr-review.el` with `M-x package-install-file`, or add it to your init f
 (require 'pr-review)
 ```
 
+An empty PR list shows **Loading pull requests…** or **Searching pull requests…**. When content is already visible, look in the buffer header for progress while opening a PR, finding a line’s history, loading commits or diffs, searching, or refreshing results. The indicator disappears when the request finishes, fails, or is cancelled.
+
 ## Find the PR for a source line
 
-In a file from a local Git clone, put the cursor on a line and run `M-x pr-review-at-point`. It uses Git blame to find the commit that last changed the line, then opens its GitHub PR in Emacs. If GitHub reports several PRs, pick one from the prompt.
+In a file from a local Git clone, put the cursor on a line and run `M-x pr-review-at-point`. It runs Git blame and GitHub lookup in the background to find the commit that last changed the line, then opens its GitHub PR in Emacs. If GitHub reports several PRs, pick one from the prompt.
 
 Uncommitted lines (including unsaved edits) have no PR. The command reports when GitHub has no PR association for the commit; it doesn’t search open PRs for proposed edits to the same line.
 
 ## Show commit changes from Dired
 
 In Dired, put point on a file or directory and run `M-x pr-review-dired-history`. The commit list shows the hash, date, author, and subject for commits reachable from `HEAD` that affected that path. A directory includes all files beneath it. Press `RET` on a commit to see only its changes for the selected path, then `q` to go back to the list. Press `q` again to return to Dired. The history doesn’t follow renames or show uncommitted changes, and no GitHub connection is needed.
+
+History loads in the background, 200 commits at a time. Press `C-c n` (`M-x pr-review-history-next-page`) to append older commits. Pages use the `HEAD` from when you opened history. Reopen history from Dired to see new commits.
 
 To compare a range in Dired history, select rows and press `r` (`M-x pr-review-range`). In Evil, use `V` to select rows, then press `r`. Without a selection, choose the older commit first and the newer commit second. Both endpoints are included, and the diff stays limited to the original file or directory. The older commit must be an ancestor of the newer one.
 
@@ -41,16 +45,22 @@ From a buffer in the repository, run `M-x pr-review-list`. It starts with open P
 | `C-c n` / `C-c p` | Fetch the next or previous page of up to 100 PRs |
 | `g` | Refresh the current page (`gr` in Evil) |
 | `c` | Switch between Open and Closed (includes merged PRs) |
-| `f` | Filter by author, title, or `my-feedback`; select `clear` or enter blank text to clear |
+| `f` | Filter by `author`, `title`, `login`, `github-title`, or `my-feedback`; select `clear` or enter blank text to clear |
 | `s` | Toggle newest/oldest first by PR creation date |
+
+On an uncached, unfiltered page, the list loads one window of PRs first (15–50 rows). You can open those rows while the rest of the 100-row page loads. If the first batch fills the page or exhausts the results, no second request is needed. Otherwise, the first rows appear sooner at the cost of one extra GitHub request. Reopening the list while it loads reuses that request.
+
+Emacs keeps up to 32 recent repository lookups and complete pages in memory, even after you kill the list buffer. Pages less than 60 seconds old reopen without a GitHub request. Older pages stay visible during a background refresh and if it fails. Press `g` (`gr` in Evil) to refresh immediately, including after switching GitHub accounts. Changing the clone's remote URLs or `GH_REPO` selects a separate cache when you reopen the list.
 
 The mode line shows the current page. Changing or clearing a filter, changing the sort order, or switching between Open and Closed returns to page 1. The Author column shows the GitHub display name when available and the login otherwise. Author (name or login) and title filters match literal text, ignoring case. Filtered pages contain up to 100 matches: the package fetches more GitHub batches as needed. Filters with few matches can take longer because they scan more PRs.
 
-Author searches run in the background. Matches appear batch by batch and can be opened immediately. The mode line shows **Searching author…** and the number of matches so far. Change pages once the search finishes, or choose a new filter or `clear` to replace it. If the search fails, the last complete list is restored.
+For large repositories, use `login` (exact GitHub username) or `github-title` (GitHub phrase search). GitHub filters these before sending results, so Emacs requests only the selected page. GitHub search uses its own matching rules, can lag behind recent updates, and limits a query to the first 1,000 results. Use `author` or `title` for exhaustive substring matching.
 
-`my-feedback` shows open PRs where the signed-in `gh` account posted a conversation or review comment or requested changes, regardless of who opened the PR. An approval without a comment does not count. This looks at feedback history, not just the current review status. Selecting it from Closed switches to Open; switching to Closed clears it.
+List loading, paging, sorting, filtering, and opening a PR by number run GitHub commands in the background. Local filter matches appear batch by batch and can be opened immediately. The mode line shows **Searching…** and the number of matches so far. Change pages once the search finishes, or choose a new filter or `clear` to replace it. If the search fails, the last complete list is restored.
 
-`gh` resolves the GitHub repository from the clone. `RET` uses the repository already shown in the PR list. After a PR opens successfully, Emacs remembers its revisions for that clone until you refresh or restart Emacs, even if you kill the review buffer. Reopening it skips the GitHub revision lookup and Git fetch as long as the revisions are still local. Otherwise, `RET` checks for the latest revisions and fetches any missing objects in the background. The mode line shows **Loading PR #…** while it waits. Opening a PR fetches missing commit objects without checking out a branch or changing your working tree. It prefers a matching SSH fetch remote, so your existing SSH key can be used. Otherwise Git fetches over HTTPS with `gh` available as a credential helper for that command only. Listing PRs still requires GitHub API authentication, even when fetching over SSH.
+`my-feedback` shows open PRs where the signed-in `gh` account posted a conversation or review comment or requested changes, regardless of who opened the PR. An approval without a comment does not count. This looks at feedback history, not just the current review status. Selecting it from Closed switches to Open; switching to Closed clears it. Older feedback is checked in batches of up to ten PRs and cached until you refresh with `g`.
+
+`gh` resolves the GitHub repository from the clone. `RET` uses the repository already shown in the PR list. After a PR opens successfully, Emacs remembers its revisions for that clone until you refresh or restart Emacs, even if you kill the review buffer. Reopening a live, cached review skips revision checks. If you killed its buffer, Emacs checks for local revisions before rebuilding it. Otherwise, `RET` checks for the latest revisions and fetches any missing objects in the background. The mode line shows **Loading PR #…** while it waits. Opening a PR fetches missing commit objects without checking out a branch or changing your working tree. It prefers a matching SSH fetch remote, so your existing SSH key can be used. Otherwise Git fetches over HTTPS with `gh` available as a credential helper for that command only. Listing PRs still requires GitHub API authentication, even when fetching over SSH.
 
 The commit list and diff views show the PR's status: **Open**, **Closed**, or **Merged**. Open PRs also show **Approved** or **Changes requested** when any reviewer's latest approval or change request has that outcome; both labels can appear. These labels load in the background after the commit list opens. Press `g` (`gr` in Evil) to refresh in the background. In the PR list, it reloads the current page and shows **Refreshing list…**. In the commit list or unified diff, it shows **Refreshing PR status…** and updates the status in both views without changing the commits or inline drafts. Refreshing clears the relevant reopen cache; reopen the PR to review newer commits.
 
@@ -71,7 +81,7 @@ In the commit list:
 
 To review a range without prompts, select commit rows and press `r`. In Evil, press `V`, extend the selection with `j` or `k`, then press `r`. A range compares the top commit's first parent to the bottom commit (both rows are included). The first commit must be an ancestor of the last; any changes merged between those snapshots are included.
 
-- **Unified (default):** See all changed files in a single patch. Emacs shows the current file’s repository-relative path in the echo area as you move. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
+- **Unified (default):** Git generates the patch in the background. Selecting another comparison from the same list cancels the previous one. Emacs shows the repository-relative path in the echo area when you enter a different file. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
 - **Side by side:** Pick a changed file to see the before and after versions in Ediff. Use `n` / `p` in the Ediff control window to move between differences and `q` to return. Use unified view for binary files, submodules, renames, and permission-only changes.
 
 In a unified diff, press `C-c C-p` (`M-x pr-review-jump-to-file`) and type part of a filename or path. Select a match to unfold that file’s patch and jump to its first added or removed line in the current diff, without opening the working-tree file. For a patch with no changed lines, such as a pure rename, the jump stops at the file’s diff header. This works in Emacs and Evil.
