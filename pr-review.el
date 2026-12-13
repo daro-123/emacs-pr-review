@@ -18,6 +18,7 @@
 (require 'diff-mode)
 (require 'dired)
 (require 'ediff)
+(require 'face-remap)
 (require 'hl-line)
 (require 'json)
 (require 'map)
@@ -34,6 +35,33 @@
 (defcustom pr-review-show-shortcuts nil
   "Show context-sensitive key hints at the start of the mode line."
   :type 'boolean :group 'pr-review)
+
+(defcustom pr-review-show-line-numbers t
+  "Show old and new source numbers in unified diffs at least 64 columns wide."
+  :type 'boolean :group 'pr-review)
+
+(defface pr-review-active-hunk '((t :inherit highlight :weight bold))
+  "Current hunk header." :group 'pr-review)
+(defface pr-review-added
+  '((((class color) (min-colors 88) (background dark)) :background "#21382b" :extend t)
+    (((class color) (min-colors 88) (background light)) :background "#edf8ef" :extend t)
+    (t :inherit success))
+  "Background for added text." :group 'pr-review)
+(defface pr-review-removed
+  '((((class color) (min-colors 88) (background dark)) :background "#402b2b" :extend t)
+    (((class color) (min-colors 88) (background light)) :background "#fceeee" :extend t)
+    (t :inherit error))
+  "Background for removed text." :group 'pr-review)
+(defface pr-review-refined-added
+  '((((class color) (min-colors 88) (background dark)) :background "#365a40")
+    (((class color) (min-colors 88) (background light)) :background "#c1e9ca")
+    (t :inherit highlight))
+  "Background for refined insertions." :group 'pr-review)
+(defface pr-review-refined-removed
+  '((((class color) (min-colors 88) (background dark)) :background "#603838")
+    (((class color) (min-colors 88) (background light)) :background "#facccc")
+    (t :inherit highlight))
+  "Background for refined deletions." :group 'pr-review)
 
 (defface pr-review-header '((t :inherit bold))
   "Review context title." :group 'pr-review)
@@ -120,6 +148,7 @@
   "Loaded PR revisions and display metadata, keyed by (clone root . PR URL).")
 (defvar pr-review--status-refreshes (make-hash-table :test #'equal))
 (defvar-local pr-review--drafts nil) ; A cell shared by the PR's commit list and diffs.
+(defvar-local pr-review--reviewed nil) ; Shared (file count . reviewed path table).
 (defvar-local pr-review--marks nil) ; Full commit IDs in this list.
 (defvar-local pr-review--selected-diff nil)
 (defvar-local pr-review--whole-diff nil)
@@ -154,7 +183,10 @@ Keep the underlying review mode and its commands active."
       (setq-local truncate-lines nil
                   word-wrap t
                   truncate-partial-width-windows nil)
-      (when font-lock-mode (font-lock-mode -1))))
+      (when font-lock-mode (font-lock-mode -1))
+      (when (derived-mode-p 'diff-mode)
+        (remove-overlays nil nil 'diff-mode 'fine)
+        (remove-overlays nil nil 'diff-mode 'syntax))))
    (pr-review--plain-text-display
     (pcase-let ((`(,truncate ,wrap ,partial ,highlight) pr-review--plain-text-display))
       (setq-local truncate-lines truncate
@@ -638,8 +670,33 @@ output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
 (defvar-local pr-review--saved-header nil)
 (defvar-local pr-review--table-width nil)
 (defvar-local pr-review--header-was-local nil)
-
 (defvar-local pr-review--spinner nil)
+(defvar-local pr-review--layout-size nil)
+
+(defun pr-review--columns (&optional window face)
+  "Return usable columns in WINDOW for FACE, respecting face remapping."
+  (if (display-graphic-p (window-frame window))
+      (window-max-chars-per-line window face)
+    (window-body-width window)))
+
+(defun pr-review--body-width ()
+  "Fit shared buffer text and overlays to the narrowest visible window."
+  (let ((windows (get-buffer-window-list (current-buffer) nil t)))
+    (if windows (apply #'min (mapcar #'pr-review--columns windows))
+      (pr-review--columns))))
+
+(defun pr-review--reflow ()
+  "Refit shared layout on zoom, reset, resize and split changes."
+  (let* ((window (get-buffer-window (current-buffer) t))
+         (size (list (pr-review--body-width) (window-font-width window)
+                     (window-font-width window 'header-line))))
+    (unless (equal size pr-review--layout-size)
+      (setq pr-review--layout-size size)
+      (if (derived-mode-p 'tabulated-list-mode)
+          (pr-review--resize-table window t)
+        (pr-review--display-drafts)
+        (when pr-review--loading-header (pr-review--update-loading)))
+      (force-mode-line-update))))
 
 (defun pr-review--stop-spinner ()
   (when pr-review--spinner
@@ -668,9 +725,11 @@ output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
                               (pr-review--list-refresh-label))
                          (pr-review--status-refresh-label))))
     (let* ((table (derived-mode-p 'pr-review-list-mode 'pr-review-mode 'pr-review-history-mode))
-           (width (or pr-review--table-width (window-body-width)))
+           (width (if (and table (not (display-graphic-p)))
+                      (or pr-review--table-width (window-body-width))
+                    (pr-review--columns (get-buffer-window (current-buffer) t) 'header-line)))
            (compact (and (< width (+ 18 (string-width label)))
-                         (or table (derived-mode-p 'pr-review-diff-mode 'pr-review-history-diff-mode))))
+                         (or table (derived-mode-p 'diff-mode 'pr-review-changes-mode))))
            (progress (propertize (if compact " […]" label) 'face 'pr-review-loading 'help-echo label)))
       (unless noninteractive
         (setq pr-review--spinner (run-at-time 0.3 0.2 #'pr-review--spin (current-buffer) progress))
@@ -744,6 +803,24 @@ output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
                       (t (format "%dd ago" (/ (floor age) 86400))))
                 'face 'pr-review-date 'help-echo (or stamp date))))
 
+(defvar-local pr-review--table-pitch nil)
+
+(defun pr-review--align-row (start)
+  "Align graphical field boundaries to the same pixel stops as the header."
+  (remove-list-of-text-properties start (point) '(display))
+  (when pr-review--table-pitch
+    (let ((column tabulated-list-padding) (limit (point)))
+      (save-excursion
+        (goto-char (+ start column))
+        (dotimes (i (1- (length tabulated-list-format)))
+          (let ((beg (point))
+                (end (next-single-property-change (point) 'tabulated-list-column-name nil limit)))
+            (cl-incf column (1+ (cadr (aref tabulated-list-format i))))
+            (goto-char end)
+            (skip-chars-backward " " beg)
+            (put-text-property (point) end 'display `(space :align-to (,(* column pr-review--table-pitch))))
+            (goto-char end)))))))
+
 (defun pr-review--print-table-row (id columns)
   "Display fitted fields but preserve ID and original COLUMNS for commands."
   (let ((start (point)) (inhibit-read-only t))
@@ -782,37 +859,82 @@ output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
            id (cl-map 'vector
                       (lambda (field column)
                         (if (or (eq field title) (eq field author))
-                            (propertize (truncate-string-to-width field (cadr column) nil nil "…")
-                                        'help-echo field)
+                            ;; A fallback font can draw the ellipsis two cells wide.
+                            (let ((width (cadr column)))
+                              (when (and pr-review--table-pitch (> width 1) (> (string-width field) width))
+                                (cl-decf width))
+                              (propertize (truncate-string-to-width field width nil nil "…")
+                                          'help-echo field))
                           field))
                       fields tabulated-list-format))
-          ;; Ordinary spaces scale with text zoom, unlike display-space padding.
-          (remove-list-of-text-properties start (point) '(display)))))
+          (pr-review--align-row start))))
     (when (and pr-review--marks (gethash id pr-review--marks))
       (add-face-text-property start (point) 'pr-review-marked t)
       (put-text-property start (1+ start) 'display
                          (propertize (pr-review--symbol "✓" "*") 'face 'pr-review-mark-indicator)))
     (add-text-properties start (point) `(tabulated-list-id ,id tabulated-list-entry ,columns))))
 
+(defun pr-review--table-header ()
+  "Align labels to body columns even with an unscaled header face."
+  (let* ((window (get-buffer-window (current-buffer) t))
+         (body (window-font-width window))
+         (header (window-font-width window 'header-line))
+         (column 0))
+    ;; Header text starts at the window edge, body text after the fringe.
+    (setq pr-review--table-pitch (and (display-graphic-p (window-frame window)) body))
+    (cl-labels ((padding (n)
+                  (cl-incf column n)
+                  (let ((spaces (make-string n ?\s)))
+                    (when (and (> n 0) pr-review--table-pitch)
+                      (put-text-property 0 n 'display `(space :align-to (,(* column body))) spaces))
+                    spaces)))
+      (concat (padding tabulated-list-padding)
+              (mapconcat (pcase-lambda (`(,name ,width ,_))
+                           (let* ((size (if (zerop width) (length name) width))
+                                  ;; A slightly wider header font can borrow part of the gap.
+                                  (available (/ (1- (* (1+ size) body)) header))
+                                  (label (truncate-string-to-width name (min size available))))
+                             (cl-incf column (length label))
+                             (concat (propertize label 'face 'pr-review-header)
+                                     (padding (- (1+ size) (length label))))))
+                         tabulated-list-format "")))))
+
 (defun pr-review--init-table-layout ()
   "Use text-sized padding in the table rows and header."
   (setq header-line-format
         (unless pr-review-plain-text-mode
           (list "" 'header-line-indent
-                (concat (make-string (max 0 tabulated-list-padding) ?\s)
-                        (mapconcat (pcase-lambda (`(,name ,width ,_))
-                                     (concat (propertize name 'face 'pr-review-header)
-                                             (make-string (max 0 (- width (length name))) ?\s)))
-                                   tabulated-list-format " ")))))
+                (pr-review--table-header))))
   (pr-review--update-loading))
 
-(defun pr-review--resize-table (window)
-  "Refit the table to WINDOW, preserving the selected entry."
-  (unless (equal pr-review--table-width (window-body-width window))
-    (setq pr-review--table-width (window-body-width window))
-    (unless (or (functionp tabulated-list-entries) (derived-mode-p 'pr-review-changes-mode))
-      (pr-review--fit-author-column tabulated-list-entries))
-    (pr-review--list-print)))
+(defun pr-review--resize-table (_window &optional force)
+  "Refit rows and headers without losing a region or row.
+FORCE also updates header spacing when only the font metrics changed."
+  (let ((width (pr-review--body-width)))
+    (when (or force (not (equal width pr-review--table-width)))
+      (setq pr-review--table-width width)
+      (unless (or (functionp tabulated-list-entries) (derived-mode-p 'pr-review-changes-mode))
+        (pr-review--fit-author-column tabulated-list-entries))
+      (when (or (derived-mode-p 'pr-review-changes-mode) (not tabulated-list-entries))
+        (pr-review--init-table-layout))
+      ;; Unlike a data refresh, a resize never changes logical row order.
+      (cl-labels ((location (pos)
+                    (save-excursion (goto-char pos) (cons (line-number-at-pos) (current-column))))
+                  (restore (loc)
+                    (save-excursion
+                      (goto-char (point-min)) (forward-line (1- (car loc)))
+                      (move-to-column (cdr loc)) (point))))
+        (let ((cursor (location (point))) (anchor (and (mark t) (location (mark t))))
+              (active mark-active)
+              (views (mapcar (lambda (w) (list w (location (window-point w)) (location (window-start w))))
+                             (get-buffer-window-list (current-buffer) nil t))))
+          (let ((deactivate-mark nil)) (tabulated-list-print t))
+          (when anchor (set-marker (mark-marker) (restore anchor)))
+          (setq mark-active active)
+          (pcase-dolist (`(,w ,pos ,top) views)
+            (set-window-point w (restore pos))
+            (set-window-start w (restore top) t))
+          (goto-char (restore cursor)))))))
 
 (defun pr-review--commit-width (rows)
   "Choose a unique hash prefix for the loaded ROWS."
@@ -833,7 +955,7 @@ output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
   (let* ((pr (derived-mode-p 'pr-review-list-mode))
          (keys (if pr [("PR" 7 nil) ("Status" 8 nil)]
                  (vector (list "Commit" (pr-review--commit-width rows) nil))))
-         (room (- (or pr-review--table-width (window-body-width))
+         (room (- (or pr-review--table-width (pr-review--body-width))
                   (if pr 19 (+ 3 (cadr (aref keys 0)))) 1))
          (author 6))
     (dolist (row rows)
@@ -844,7 +966,7 @@ output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
     (let* ((show-author (>= room 36))
            (remaining (- room (if show-author (1+ author) 0)))
            (date (>= remaining 48))
-           (title (max 7 (cond (date (- remaining 11))
+           (title (max 1 (cond (date (- remaining 11))
                                (show-author (min remaining 37))
                                (t (min remaining 29))))))
       (setq tabulated-list-format
@@ -859,7 +981,6 @@ output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
   (setq-local hl-line-face 'pr-review-current-row)
   (setq tabulated-list-padding 2)
   (hl-line-mode 1)
-  (add-hook 'window-size-change-functions #'pr-review--resize-table nil t)
   (if (derived-mode-p 'pr-review-changes-mode)
       (pr-review--init-table-layout)
     (setq tabulated-list-printer #'pr-review--print-table-row)
@@ -1300,7 +1421,7 @@ Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
     (when pr-review-plain-text-mode (insert (aref columns 0) "  "))
     (insert (propertize (format "%-5s" code) 'face face)
             (if pr-review-plain-text-mode (aref columns 2)
-              (pr-review--short-path (aref columns 2) (- (or pr-review--table-width (window-body-width)) 8)))
+              (pr-review--short-path (aref columns 2) (- (or pr-review--table-width (pr-review--body-width)) 8)))
             "\n")
     (add-text-properties start (point) `(tabulated-list-id ,id tabulated-list-entry ,columns wrap-prefix "       "))
     (unless (or pr-review-plain-text-mode
@@ -1651,8 +1772,8 @@ without following it across renames.  Press RET to see a commit's patch."
 
 (defvar-local pr-review--title nil)
 
-(defun pr-review--draft-count ()
-  (let ((n (length (car pr-review--drafts))))
+(defun pr-review--draft-count (&optional count)
+  (let ((n (or count (length (car pr-review--drafts)))))
     (if (zerop n) ""
       (propertize (format " · %d draft%s" n (if (= n 1) "" "s")) 'face 'warning))))
 
@@ -1730,10 +1851,51 @@ without following it across renames.  Press RET to see a commit's patch."
                                    '("Changes requested") (butlast ordered)))))))
     (or result "")))
 
+(defun pr-review--progress ()
+  "Return local progress for the PR and its whole diff."
+  (when (and pr-review--reviewed (car pr-review--reviewed)
+             (or pr-review--whole-diff (derived-mode-p 'pr-review-mode)))
+    (format "  Reviewed %d/%d" (hash-table-count (cdr pr-review--reviewed)) (car pr-review--reviewed))))
+
+(defun pr-review--review-heading ()
+  (unless pr-review--whole-diff (user-error "Open the whole PR in unified view with a"))
+  (or (get-text-property (max (point-min) (min (point) (1- (point-max)))) 'pr-review-summary)
+      (user-error "Move to a file in the patch")))
+
+(defun pr-review-toggle-reviewed ()
+  "Toggle local review progress for this file without changing folds."
+  (interactive nil pr-review-diff-mode)
+  (let* ((heading (pr-review--review-heading)) (path (overlay-get heading 'path))
+         (files (cdr pr-review--reviewed)))
+    (if (gethash path files) (remhash path files) (puthash path t files))
+    (pr-review--refresh-heading heading (pr-review--body-width))
+    (force-mode-line-update t)
+    (message "%s" (pr-review--progress))))
+
+(defun pr-review--move-unreviewed (backward)
+  (let* ((current (pr-review--review-heading))
+         (order (if backward (reverse pr-review--summaries) pr-review--summaries))
+         (target (seq-find (lambda (heading)
+                             (and (<= (point-min) (overlay-start heading) (1- (point-max)))
+                                  (not (gethash (overlay-get heading 'path) (cdr pr-review--reviewed)))))
+                           (cdr (memq current order)))))
+    (unless target (user-error "No %s unreviewed file" (if backward "previous" "next")))
+    (goto-char (overlay-start target))))
+
+(defun pr-review-next-unreviewed ()
+  "Go to the next unreviewed file heading."
+  (interactive nil pr-review-diff-mode)
+  (pr-review--move-unreviewed nil))
+
+(defun pr-review-previous-unreviewed ()
+  "Go to the previous unreviewed file heading."
+  (interactive nil pr-review-diff-mode)
+  (pr-review--move-unreviewed t))
+
 (defun pr-review--context-line ()
   "Fit the current review context above the table or patch."
   (unless pr-review-plain-text-mode
-    (let ((room (max 1 (- (window-body-width) 2))) title detail)
+    (let ((room (max 1 (- (pr-review--columns nil 'tab-line) 2))) title detail)
       (cond
        ((derived-mode-p 'pr-review-list-mode)
         (setq title (concat "Pull Requests  " (string-join (cdr pr-review--list-repo) "/"))
@@ -1741,6 +1903,10 @@ without following it across renames.  Press RET to see a commit's patch."
        ((derived-mode-p 'pr-review-changes-mode)
         (setq title (concat "Changes  " (file-name-nondirectory (directory-file-name default-directory)))
               detail (pr-review--change-count)))
+       ((derived-mode-p 'pr-review-local-diff-mode)
+        (let ((n (length pr-review--summaries)))
+          (setq title (concat "Local Changes · " (file-name-nondirectory (directory-file-name default-directory)))
+                detail (format "  %d file%s" n (if (= n 1) "" "s")))))
        ((derived-mode-p 'pr-review-history-mode)
         (setq title (pr-review--history-title) detail (pr-review--history-filter-text)))
        (t
@@ -1750,6 +1916,9 @@ without following it across renames.  Press RET to see a commit's patch."
                (status (pr-review--fit-status (- space 9))))
           (when (string-empty-p status) (setq status (pr-review--fit-status space)))
           (setq detail (unless (string-empty-p status) (concat "  " status)))
+          (when-let* ((progress (pr-review--progress))
+                      ((<= (+ (string-width progress) (string-width status)) space)))
+            (setq detail (concat progress detail)))
           (when (and detail (= (string-width status) space)) (setq title number)))))
       (setq detail (copy-sequence (or detail "")))
       (unless (derived-mode-p 'pr-review-mode 'pr-review-diff-mode)
@@ -1770,11 +1939,14 @@ without following it across renames.  Press RET to see a commit's patch."
                    ('pr-review-history-mode "m Mark   r Review   C-c n More")
                    ('pr-review-diff-mode (if pr-review--whole-diff "C-c C-c Draft   S Submit" "TAB Fold   ]c Next"))
                    (_ "TAB Fold   ]c Next   C-c C-p File"))))
-      (concat (when (> (window-body-width) 72) (concat " " hints "  ")) " ? Help  "))))
+      (concat (when (> (pr-review--columns nil 'mode-line) 72) (concat " " hints "  ")) " ? Help  "))))
 
 (defun pr-review--setup-context ()
+  (add-hook 'text-scale-mode-hook #'pr-review--reflow nil t)
+  (add-hook 'window-configuration-change-hook #'pr-review--reflow nil t)
   ;; Leave existing tab bars and custom mode lines intact.
-  (when (and (derived-mode-p 'tabulated-list-mode 'pr-review-diff-mode) (not tab-line-format))
+  (when (and (derived-mode-p 'tabulated-list-mode 'pr-review-diff-mode 'pr-review-local-diff-mode)
+             (not tab-line-format))
     (setq-local tab-line-format pr-review--context-tab))
   (when mode-line-format
     (setq-local mode-line-format (list "" '(:eval (pr-review--hints)) mode-line-format))))
@@ -1784,12 +1956,13 @@ without following it across renames.  Press RET to see a commit's patch."
   (let* ((n (length tabulated-list-entries))
          (selected (pr-review--selection-count))
          (details (concat selected (pr-review--marked-count) (pr-review--draft-count)
-                          (when pr-review--side-by-side " · Ediff")))
-         (room (- (window-body-width) (string-width details) 20))
+                          (when pr-review--side-by-side " · Ediff")
+                          (unless (pr-review--context-tab-p) (pr-review--progress))))
+         (room (- (pr-review--columns nil 'mode-line) (string-width details) 20))
          (count (unless (or selected (< room 24))
                   (format " · %d commit%s" n (if (= n 1) "" "s")))))
     (concat (unless (pr-review--context-tab-p)
-              (let* ((status (pr-review--fit-status (max 19 (- (window-body-width) 16))))
+              (let* ((status (pr-review--fit-status (max 19 (- (pr-review--columns nil 'mode-line) 16))))
                      (title (truncate-string-to-width (or pr-review--title "")
                                                       (max 12 (- room (string-width status))) nil nil "…")))
                 (concat " " (propertize (string-replace "%" "%%" title)
@@ -1806,13 +1979,14 @@ without following it across renames.  Press RET to see a commit's patch."
         (buffer (get-buffer-create (pr-review--review-buffer-name url))))
     (with-current-buffer buffer
       (let ((side-by-side pr-review--side-by-side)
+            (reviewed pr-review--reviewed)
             (drafts pr-review--drafts))
         (unless (and (equal pr-review--head head) (equal pr-review--base merge-base))
           (when (car drafts)
             (unless (yes-or-no-p "PR diff changed. Discard its inline drafts? ")
               (user-error "Kept the previous PR view and its drafts"))
             (pr-review--clear-drafts))
-          (setq drafts nil))
+          (setq drafts nil reviewed nil))
         (pr-review-mode)
         (setq default-directory root
               pr-review--url url
@@ -1820,6 +1994,7 @@ without following it across renames.  Press RET to see a commit's patch."
               pr-review--head head
               pr-review--status status
               pr-review--drafts (or drafts (list nil))
+              pr-review--reviewed (or reviewed (cons nil (make-hash-table :test #'equal)))
               pr-review--side-by-side side-by-side
               tabulated-list-entries commits
               pr-review--title (format "#%d %s" number (alist-get 'title pr))
@@ -2214,6 +2389,12 @@ If the file has no changed lines, jump to its diff header instead."
                                pr-review--diff-files)
                  pr-review--diff-files)))
     (unless files (user-error "No changed files in this diff"))
+    (let ((counts (make-hash-table :test #'equal)) (seen (make-hash-table :test #'equal)))
+      (dolist (entry files) (cl-incf (gethash (car entry) counts 0)))
+      (setq files (mapcar (pcase-lambda (`(,path . ,pos))
+                            (cons (if (= 1 (gethash path counts)) path
+                                    (format "%s · %d" path (cl-incf (gethash path seen 0)))) pos))
+                          files)))
     (let* ((completion-styles (append completion-styles '(substring)))
            (file (completing-read "Jump to changed file: " files nil t)))
       (when-let* ((target (cdr (assoc file files))))
@@ -2221,7 +2402,7 @@ If the file has no changed lines, jump to its diff header instead."
         (outline-show-subtree)
         (pr-review--refresh-summaries)
         (save-restriction
-          (narrow-to-region target (next-single-property-change target 'pr-review-path nil (point-max)))
+          (narrow-to-region target (next-single-property-change target 'pr-review-summary nil (point-max)))
           (when-let* ((change (text-property-search-forward 'pr-review-change t t)))
             (goto-char (prop-match-beginning change))))))))
 
@@ -2315,17 +2496,17 @@ With NEW-SIDE, map removed lines to their position in the new file."
 (defun pr-review--draft-card (anchor body)
   (let* ((end (nth 2 anchor)) (start (nth 3 anchor))
          (label (if start (format "lines %d-%d" start end) (format "line %d" end)))
-         (width (max 2 (- (window-body-width) 6)))
+         (width (max 2 (- (pr-review--body-width) 6)))
          (guide (propertize (concat "\n  " (pr-review--symbol "│" "|") " ")
                             'face 'pr-review-draft-border)))
     (concat (propertize (concat "\n  " (pr-review--symbol "╭" "+") " ") 'face 'pr-review-draft-border)
-            (propertize (concat "Draft · " label) 'face 'pr-review-draft-label)
+            (propertize (truncate-string-to-width (concat "Draft · " label) width nil nil "…") 'face 'pr-review-draft-label)
             guide guide
             (mapconcat (lambda (line) (propertize line 'face 'pr-review-comment))
                        (split-string (pr-review--wrap-draft body width) "\n" nil) guide)
             guide
             (propertize (concat "\n  " (pr-review--symbol "╰" "+") " ") 'face 'pr-review-draft-border)
-            (propertize "C-c C-c" 'face 'pr-review-key) " Edit")))
+            (truncate-string-to-width (concat (propertize "C-c C-c" 'face 'pr-review-key) " Edit") width))))
 
 (defun pr-review--display-drafts ()
   "Annotate draft endpoints without inserting text into the patch."
@@ -2334,6 +2515,9 @@ With NEW-SIDE, map removed lines to their position in the new file."
       (widen)
       (setq pr-review--draft-cards nil)
       (remove-overlays (point-min) (point-max) 'pr-review-draft t)
+      (when pr-review--whole-diff
+        (unless pr-review--reviewed (setq pr-review--reviewed (cons nil (make-hash-table :test #'equal))))
+        (setcar pr-review--reviewed (length pr-review--summaries)))
       (when (and pr-review--whole-diff (not pr-review-plain-text-mode))
         (pcase-dolist (`(,anchor . ,body) (car pr-review--drafts))
           (when (pr-review--goto-draft anchor)
@@ -2393,7 +2577,7 @@ With NEW-SIDE, map removed lines to their position in the new file."
   (if (outline-invisible-p (line-end-position))
       (outline-show-subtree)
     (outline-hide-subtree))
-  (pr-review--refresh-summaries))
+  (pr-review--refresh-summaries (get-text-property (point) 'pr-review-summary)))
 
 (defun pr-review-toggle-all-folds ()
   "Collapse all files, or expand everything if already collapsed."
@@ -2415,22 +2599,89 @@ With NEW-SIDE, map removed lines to their position in the new file."
   (outline-cycle-buffer)
   (pr-review--refresh-summaries))
 
+(defvar-local pr-review--active-hunk nil)
+(defvar-local pr-review--active-line nil)
+(defvar-local pr-review--gutters-visible nil)
+
 (defun pr-review--mark-change-starts ()
-  "Mark the first line of each contiguous change in a unified patch."
+  "Index hunk headers, source positions and contiguous changes in one pass."
   (save-excursion
     (goto-char (point-min))
     (with-silent-modifications
-      (while (re-search-forward "^@@ " nil t)
-        (forward-line 1)
-        (let (in-change)
+      (while (re-search-forward
+              "^@@ -\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? [+]\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? @@\\(.*\\)$" nil t)
+        (let* ((start (line-beginning-position))
+               (heading (get-text-property start 'pr-review-summary))
+               (hunk (make-overlay start (point)))
+               (old (string-to-number (match-string 1)))
+               (new (string-to-number (match-string 3)))
+               (context (match-string-no-properties 5))
+               (last (max (+ old (string-to-number (or (match-string 2) "1")))
+                          (+ new (string-to-number (or (match-string 4) "1")))))
+               (size (max 3 (length (number-to-string (1- last)))))
+               (gutter-format (format "%%%ds %%%ds %%s " size size))
+               (separator (pr-review--symbol "│" "|"))
+               in-change)
+          (overlay-put hunk 'evaporate t)
+          (overlay-put hunk 'label
+                       (format "%s L%d %s L%d%s" (make-string 2 (aref (pr-review--symbol "─" "-") 0))
+                               old (pr-review--symbol "→" "->") new context))
+          (when heading (overlay-put heading 'hunks (cons hunk (overlay-get heading 'hunks))))
+          (forward-line 1)
           (while (memq (char-after) '(?+ ?- ?\s ?\\))
-            (pcase (char-after)
-              (?\s (setq in-change nil))
-              ((or ?+ ?-)
-               (unless in-change
-                 (put-text-property (point) (1+ (point)) 'pr-review-change t)
-                 (setq in-change t))))
-            (forward-line 1)))))))
+            (let ((kind (char-after)))
+              (unless (eq kind ?\\)
+                (put-text-property
+                 (point) (1+ (point)) 'pr-review-gutter
+                 (propertize (format gutter-format (if (= kind ?+) "" old)
+                                     (if (= kind ?-) "" new) separator)
+                             'face 'pr-review-directory))
+                (unless (= kind ?+) (cl-incf old))
+                (unless (= kind ?-) (cl-incf new))
+                (if (= kind ?\s) (setq in-change nil)
+                  (unless in-change
+                    (put-text-property (point) (1+ (point)) 'pr-review-change t)
+                    (setq in-change t)))))
+            (forward-line 1))
+          (put-text-property start (point) 'pr-review-hunk hunk))))))
+
+(defun pr-review--show-gutters (width)
+  "Only change line prefixes when crossing the readable WIDTH threshold."
+  (let ((show (and pr-review-show-line-numbers (not pr-review-plain-text-mode) (>= width 64))))
+    (unless (eq show pr-review--gutters-visible)
+      (setq pr-review--gutters-visible show)
+      (with-silent-modifications
+        (if (not show) (remove-text-properties (point-min) (point-max) '(line-prefix nil))
+          (save-excursion
+            (goto-char (point-min))
+            (let (match)
+              (while (setq match (text-property-search-forward 'pr-review-gutter nil nil))
+                (put-text-property (prop-match-beginning match) (prop-match-end match)
+                                   'line-prefix (prop-match-value match))))))))))
+
+(defun pr-review--paint-hunk (hunk)
+  (overlay-put hunk 'display
+               (unless pr-review-plain-text-mode
+                 (propertize (or (overlay-get hunk 'text) (overlay-get hunk 'label)) 'face
+                             (if (eq hunk pr-review--active-hunk) 'pr-review-active-hunk 'shadow)))))
+
+(defun pr-review--highlight-hunk ()
+  "Emphasize only the current hunk header and source numbers."
+  (let* ((start (line-beginning-position))
+         (current (get-text-property start 'pr-review-hunk))
+         (previous pr-review--active-hunk)
+         (prefix (get-text-property start 'line-prefix)))
+    (unless (eq current previous)
+      (setq pr-review--active-hunk current)
+      (when previous (pr-review--paint-hunk previous))
+      (when current (pr-review--paint-hunk current)))
+    (cond ((and prefix current pr-review--gutters-visible)
+           (unless pr-review--active-line
+             (setq pr-review--active-line (make-overlay start (1+ start)))
+             (overlay-put pr-review--active-line 'evaporate t))
+           (move-overlay pr-review--active-line start (1+ start))
+           (overlay-put pr-review--active-line 'line-prefix (propertize prefix 'face 'pr-review-header)))
+          (pr-review--active-line (delete-overlay pr-review--active-line)))))
 
 (defun pr-review--move-change (backward)
   (let ((target (save-excursion
@@ -2459,6 +2710,9 @@ With NEW-SIDE, map removed lines to their position in the new file."
   :parent diff-mode-map
   "g" #'pr-review-refresh
   "q" #'quit-window
+  "x" #'pr-review-toggle-reviewed
+  "[ r" #'pr-review-previous-unreviewed
+  "] r" #'pr-review-next-unreviewed
   "C-c C-c" #'pr-review-comment-at-point
   "C-c C-j" #'pr-review-visit-change
   "C-c C-o" #'pr-review-visit
@@ -2470,17 +2724,30 @@ With NEW-SIDE, map removed lines to their position in the new file."
           (propertize (format " -%d" removed) 'face 'error)))
 
 (defun pr-review--file-summary (start end path)
-  "Cache counts once; leave the original Git metadata available in plain text."
-  (let ((heading (make-overlay start (line-end-position))) (added 0) (removed 0))
+  "Cache display metadata for START..END, keeping unknown lines visible."
+  (let ((heading (make-overlay start (line-end-position))) (added 0) (removed 0)
+        (type "M") old-mode new-mode from binary)
     (overlay-put heading 'evaporate t)
-    (overlay-put heading 'face '(:overline t))
     (overlay-put heading 'path path)
+    (overlay-put heading 'draft-path (pr-review--diff-path-at-point))
+    (overlay-put heading 'help-echo path)
     (save-excursion
       (forward-line 1)
       (let ((beg (point)))
-        (when (looking-at "index ") (forward-line 1))
-        (when (and (looking-at "--- ") (zerop (forward-line 1)) (looking-at "+++ ")
-                   (zerop (forward-line 1)) (looking-at "@@ "))
+        (while (and (< (point) end)
+                    (cond ((looking-at "new file mode ") (setq type "A"))
+                          ((looking-at "deleted file mode ") (setq type "D"))
+                          ((looking-at "old mode \\([0-7]+\\)$") (setq old-mode (match-string-no-properties 1)))
+                          ((looking-at "new mode \\([0-7]+\\)$") (setq new-mode (match-string-no-properties 1)))
+                          ((looking-at "\\(rename\\|copy\\) from \\(.+\\)$")
+                           (setq type (if (equal (match-string 1) "rename") "R" "C")
+                                 from (match-string-no-properties 2)))
+                          ((looking-at "Binary files .* differ$") (setq binary t))
+                          ((looking-at "--- /dev/null$") (setq type "A"))
+                          ((looking-at "[+][+][+] /dev/null$") (setq type "D"))
+                          ((looking-at "\\(?:index \\|similarity index \\|rename to \\|copy to \\|--- \\|[+][+][+] \\)"))))
+          (forward-line 1))
+        (when (< beg (point))
           (let ((meta (make-overlay beg (point))))
             (overlay-put meta 'evaporate t)
             (overlay-put heading 'metadata meta))))
@@ -2489,9 +2756,16 @@ With NEW-SIDE, map removed lines to their position in the new file."
           (if (= (char-before) ?+) (cl-incf added) (cl-incf removed)))))
     (cl-incf pr-review--total-added added)
     (cl-incf pr-review--total-removed removed)
+    (overlay-put heading 'type (if binary "B" type))
+    (overlay-put heading 'from from)
     (overlay-put heading 'added added)
     (overlay-put heading 'removed removed)
-    (overlay-put heading 'stats (pr-review--stats added removed))
+    (overlay-put heading 'description
+                 (cond (binary (pcase type ("A" "Binary (added)") ("D" "Binary (deleted)") (_ "Binary")))
+                       ((and old-mode new-mode)
+                        (format "%s %s %s" old-mode (pr-review--symbol "→" "->") new-mode))))
+    (overlay-put heading 'stats (if (and (zerop (+ added removed)) (overlay-get heading 'description))
+                                    (overlay-get heading 'description) (pr-review--stats added removed)))
     (put-text-property start end 'pr-review-summary heading)
     (push heading pr-review--summaries)))
 
@@ -2500,7 +2774,7 @@ With NEW-SIDE, map removed lines to their position in the new file."
   (let ((added 0) (removed 0) (drafts 0))
     (dolist (heading pr-review--summaries)
       (let ((n (if pr-review--whole-diff
-                   (cl-count (overlay-get heading 'path) (car pr-review--drafts) :key #'caar :test #'equal)
+                   (cl-count (overlay-get heading 'draft-path) (car pr-review--drafts) :key #'caar :test #'equal)
                  0)))
         (overlay-put heading 'drafts n)
         (setq added (max added (overlay-get heading 'added))
@@ -2510,33 +2784,76 @@ With NEW-SIDE, map removed lines to their position in the new file."
           (if (zerop drafts) 0 (length (format "[%d]" drafts))))))
 
 (defun pr-review--summary-counts (heading widths)
-  (pcase-let ((`(,added ,removed ,drafts) widths)
-              (n (overlay-get heading 'drafts)))
-    (concat "  " (propertize (string-pad (format "+%d" (overlay-get heading 'added)) added nil t) 'face 'success)
-            " " (propertize (string-pad (format "-%d" (overlay-get heading 'removed)) removed nil t) 'face 'error)
+  (pcase-let ((`(,plus ,minus ,drafts) widths)
+              (added (overlay-get heading 'added)) (removed (overlay-get heading 'removed))
+              (description (overlay-get heading 'description)) (n (overlay-get heading 'drafts)))
+    (concat (when description (concat "  " description))
+            (unless (and description (zerop (+ added removed)))
+              (concat "  " (propertize (string-pad (format "+%d" added) plus nil t) 'face 'success)
+                      " " (propertize (string-pad (format "-%d" removed) minus nil t) 'face 'error)))
             (when (> drafts 0)
               (propertize (string-pad (if (zerop n) "" (format "[%d]" n)) (+ 2 drafts) nil t)
                           'face 'pr-review-draft-label)))))
 
-(defun pr-review--fold-indicators ()
-  "Use the file triangle instead of outline dots, retaining folded hunk cues."
-  (remove-overlays (point-min) (point-max) 'pr-review-hunk-indicator t)
-  (remove-from-invisibility-spec '(outline . t))
-  (remove-from-invisibility-spec 'outline)
-  (add-to-invisibility-spec (if pr-review-plain-text-mode '(outline . t) 'outline))
-  (unless pr-review-plain-text-mode
-    (save-excursion
-      (dolist (overlay (overlays-in (point-min) (point-max)))
-        (when (eq (overlay-get overlay 'invisible) 'outline)
-          (goto-char (overlay-start overlay))
-          (beginning-of-line)
-          (when (looking-at "@@")
-            (let ((marker (make-overlay (point) (line-end-position))))
-              (overlay-put marker 'pr-review-hunk-indicator t)
-              (overlay-put marker 'after-string (propertize (pr-review--symbol "…" "...") 'face 'shadow)))))))))
+(defvar-local pr-review--count-widths nil)
 
-(defun pr-review--refresh-summaries ()
-  "Update file headings and hide cards attached to folded lines."
+(defun pr-review--summary-name (heading room)
+  "Show the filename first and spend remaining ROOM on nearby parents."
+  (let* ((path (overlay-get heading 'path)) (file (file-name-nondirectory path))
+         (from (overlay-get heading 'from))
+         (arrow (when from (concat " " (pr-review--symbol "→" "->") " ")))
+         (rename (when from (concat from arrow path)))
+         (short (when from (concat (file-name-nondirectory from) arrow file)))
+         (dir (file-name-directory path))
+         (extra (- room (string-width file) 2)))
+    (propertize
+     (cond ((and rename (<= (string-width rename) room)) rename)
+           ((and short (<= (string-width short) room)) short)
+           (t (concat (truncate-string-to-width file room nil nil "…")
+                      (when (and dir (> extra 1))
+                        (let ((parent (pr-review--short-path (directory-file-name dir) extra)))
+                          (concat "  " (propertize parent 'face 'pr-review-directory)))))))
+     'help-echo (or rename path))))
+
+(defun pr-review--summary-text (heading width folded)
+  (let* ((state (get-text-property (overlay-start heading) 'pr-review-state))
+         (prefix (concat (if folded (pr-review--symbol "▶" ">") (pr-review--symbol "▼" "v")) " "
+                         (when pr-review--whole-diff
+                           (if (and pr-review--reviewed (gethash (overlay-get heading 'path) (cdr pr-review--reviewed)))
+                               (concat (pr-review--symbol "✓" "*") " ") "  "))
+                         (when state (string-pad (format "[%s] " state) 12 nil t))
+                         (overlay-get heading 'type) "  "))
+         (suffix (pr-review--summary-counts heading pr-review--count-widths))
+         (room (- width 2 (string-width prefix) (string-width suffix))))
+    (when (< room 1)
+      (setq prefix (concat (substring prefix 0 1) " ")
+            suffix (concat " " (overlay-get heading 'stats))
+            room (max 1 (- width 2 (string-width prefix) (string-width suffix)))))
+    (let* ((name (pr-review--summary-name heading room))
+           (text (concat prefix name (make-string (max 0 (- room (string-width name))) ?\s) suffix)))
+      (add-face-text-property 0 (length text) 'pr-review-file-header t text)
+      text)))
+
+(defun pr-review--refresh-heading (heading width)
+  (let ((folded (outline-invisible-p (overlay-end heading))))
+    (when-let* ((meta (overlay-get heading 'metadata)))
+      (overlay-put meta 'display (unless pr-review-plain-text-mode "")))
+    (overlay-put heading 'face (unless pr-review-plain-text-mode '(:overline t)))
+    (overlay-put heading 'display (unless pr-review-plain-text-mode
+                                    (pr-review--summary-text heading width folded)))
+    (when-let* ((next (overlay-get heading 'next)))
+      (overlay-put next 'before-string (unless (or folded pr-review-plain-text-mode) "\n")))
+    (dolist (hunk (overlay-get heading 'hunks))
+      (let* ((hidden (and (not pr-review-plain-text-mode) (not folded)
+                          (outline-invisible-p (overlay-end hunk))))
+             (cue (if hidden (concat " " (pr-review--symbol "…" "...")) "")))
+        (overlay-put hunk 'pr-review-hunk-indicator hidden)
+        (overlay-put hunk 'text (concat (truncate-string-to-width (overlay-get hunk 'label)
+                                                                 (max 1 (- width 2 (string-width cue))) nil nil "…") cue))
+        (pr-review--paint-hunk hunk)))))
+
+(defun pr-review--refresh-summaries (&optional changed)
+  "Update CHANGED file after folding, or rebuild the entire layout."
   (save-restriction
     (widen)
     (setq pr-review--overview
@@ -2546,26 +2863,18 @@ With NEW-SIDE, map removed lines to their position in the new file."
               (concat (format "%d file%s  " n (if (= n 1) "" "s"))
                       (pr-review--stats pr-review--total-added pr-review--total-removed)))))
     (pcase-dolist (`(,overlay . ,card) pr-review--draft-cards)
-      (overlay-put overlay 'after-string (unless (invisible-p (overlay-start overlay)) card)))
-    (pr-review--fold-indicators)
-    (let ((widths (pr-review--summary-widths)))
-      (dolist (heading pr-review--summaries)
-        (when-let* ((meta (overlay-get heading 'metadata)))
-          (overlay-put meta 'display (unless pr-review-plain-text-mode "")))
-        (overlay-put
-         heading 'display
-         (unless pr-review-plain-text-mode
-           (let* ((path (overlay-get heading 'path))
-                  (folded (outline-invisible-p (overlay-end heading)))
-                  (state (get-text-property (overlay-start heading) 'pr-review-state))
-                  (prefix (if state (format "[%s] " state) ""))
-                  (suffix (pr-review--summary-counts heading widths))
-                  (room (max 1 (- (window-body-width) 4 (string-width prefix) (string-width suffix))))
-                  (name (pr-review--short-path path room))
-                  (text (concat prefix (if folded (pr-review--symbol "▶" ">") (pr-review--symbol "▼" "v"))
-                                " " name (make-string (max 0 (- room (string-width name))) ?\s) suffix)))
-             (add-face-text-property 0 (length text) 'pr-review-file-header t text)
-             text)))))))
+      (when (or (not changed) (eq changed (get-text-property (overlay-start overlay) 'pr-review-summary)))
+        (overlay-put overlay 'after-string (unless (invisible-p (overlay-start overlay)) card))))
+    (let ((width (pr-review--body-width)))
+      (unless changed
+        (remove-from-invisibility-spec '(outline . t))
+        (remove-from-invisibility-spec 'outline)
+        (add-to-invisibility-spec (if pr-review-plain-text-mode '(outline . t) 'outline))
+        (setq pr-review--count-widths (pr-review--summary-widths))
+        (pr-review--show-gutters width))
+      (dolist (heading (if changed (list changed) pr-review--summaries))
+        (pr-review--refresh-heading heading width)))
+    (pr-review--highlight-hunk)))
 
 (defun pr-review--annotate-diff-paths ()
   "Mark each Git patch section and index its header for file jumps."
@@ -2592,46 +2901,45 @@ With NEW-SIDE, map removed lines to their position in the new file."
             (setq end start)))))))
 
 (defun pr-review--diff-context (&optional details)
-  "Keep the filename visible even when its directory does not fit."
+  "Fit the file and staging label before optional DETAILS and directories."
   (let* ((pos (max (point-min) (min (point) (1- (point-max)))))
          (state (get-text-property pos 'pr-review-state))
          (relative (get-text-property pos 'pr-review-path))
-         (path (if (and state relative)
+         (tab (and details (pr-review--context-tab-p)))
+         (path (if (and state relative (not tab))
                    (concat (file-name-nondirectory (directory-file-name default-directory)) "/" relative)
                  (or relative "")))
-         (file (file-name-nondirectory path))
-         (room (max 1 (- (window-body-width) 2
-                         (string-width (or (nth 1 pr-review--loading-header) "")))))
-         (tab (and details (pr-review--context-tab-p)))
          (summary (and details (not pr-review-plain-text-mode) (get-text-property pos 'pr-review-summary)))
-         (info (when summary
-                 (concat " · " (or pr-review--overview
-                                   (concat (overlay-get summary 'position) "  " (overlay-get summary 'stats))))))
-         (parent (file-name-nondirectory (directory-file-name (or (file-name-directory path) ""))))
-         (reserve (+ (string-width file) (if (string-empty-p parent) 0 (1+ (string-width parent)))))
-         (drafts (pr-review--draft-count))
-         (extra (- room (if (<= (+ reserve (string-width drafts)) room) reserve (string-width file))))
-         (status (cond (state (format "[%s] " state))
-                       ((and (not details) pr-review--status) (concat (pr-review--status-text pr-review--status) " · "))
-                       (t ""))))
-    (when (> (string-width drafts) extra) (setq drafts ""))
-    (when (> (+ (string-width (or info "")) (string-width drafts)
-                (if state (string-width status) 0)) extra)
-      (setq info nil))
-    (cl-decf room (string-width (or info "")))
-    (cl-decf extra (string-width (or info "")))
-    (when (and details (not tab) pr-review--status)
-      (let ((labels (pr-review--fit-status (- extra (string-width drafts) 3))))
-        (setq status (if (string-empty-p labels) "" (concat labels " · ")))))
-    (when (> (+ (string-width status) (string-width drafts)) extra) (setq status ""))
-    (let* ((title (when (and details (not tab) pr-review--title
-                             (> (- extra (string-width status) (string-width drafts)) 9))
-                    (concat (truncate-string-to-width pr-review--title
-                                                      (min 32 (- extra (string-width status) (string-width drafts) 3))
-                                                      nil nil "…") " · ")))
-           (width (- room (string-width status) (string-width drafts) (string-width (or title ""))))
-           (name (pr-review--short-path path width)))
-      (concat " " (string-replace "%" "%%" (or title "")) status (string-replace "%" "%%" name) drafts info))))
+         (room (max 1 (- (pr-review--columns nil 'header-line) 2
+                         (string-width (or (nth 1 pr-review--loading-header) "")))))
+         (extra (- room (string-width (file-name-nondirectory path))))
+         (n (and summary pr-review--whole-diff (overlay-get summary 'drafts)))
+         (indent " ") prefix suffix)
+    (cl-labels ((fit (text)
+                  (when (and text (<= (string-width text) extra))
+                    (cl-decf extra (string-width text)) text)))
+      (when state
+        (let ((label (format "[%s] " state)))
+          (when (= (string-width label) (1+ extra))
+            (setq indent "") (cl-incf room) (cl-incf extra))
+          (setq prefix (fit label))))
+      (when summary
+        (setq suffix (if pr-review--overview (fit (concat " · " pr-review--overview))
+                       (when-let* ((position (fit (concat " · " (overlay-get summary 'position)))))
+                         (concat position (fit (concat "  " (overlay-get summary 'stats))))))))
+      (setq suffix (concat suffix (unless (and summary pr-review--overview)
+                                    (fit (pr-review--draft-count n)))))
+      (unless (or tab state)
+        (let ((status (if details (pr-review--fit-status (- extra 3))
+                        (and pr-review--status (pr-review--status-text pr-review--status)))))
+          (when (and status (not (string-empty-p status)))
+            (setq prefix (fit (concat status " · ")))))
+        (when (and details pr-review--title (> extra 9))
+          (let ((title (truncate-string-to-width pr-review--title (min 32 (- extra 3)) nil nil "…")))
+            (setq prefix (concat (fit (concat title " · ")) prefix))))
+        (setq suffix (concat suffix (fit (pr-review--progress)))))
+      (let ((name (pr-review--short-path path (- room (string-width (or prefix "")) (string-width suffix)))))
+        (concat indent (string-replace "%" "%%" (concat prefix name)) suffix)))))
 
 (defvar-keymap pr-review-local-diff-mode-map
   :parent diff-mode-map
@@ -2647,6 +2955,7 @@ With NEW-SIDE, map removed lines to their position in the new file."
   (keymap-set map "<backtab>" #'pr-review--cycle-folds)
   (keymap-set map "C-c TAB" #'pr-review-toggle-all-folds)
   (keymap-set map "C-c C-p" #'pr-review-jump-to-file)
+  (keymap-set map "C-c C-b" #'diff-refine-hunk)
   (keymap-set map "] c" #'pr-review-next-change)
   (keymap-set map "[ c" #'pr-review-previous-change))
 
@@ -2658,20 +2967,24 @@ With NEW-SIDE, map removed lines to their position in the new file."
   "Read a unified PR diff without applying hunks."
   (pr-review--setup-diff))
 
-(defun pr-review--resize-diff (window)
-  (with-selected-window window (pr-review--display-drafts)))
-
 (defun pr-review--setup-diff ()
+  (setq-local diff-font-lock-syntax 'hunk-only diff-refine nil)
+  ;; Do not carry line prefixes or references to review overlays into a yank.
+  (add-function :filter-return (local 'filter-buffer-substring-function) #'substring-no-properties)
+  (dolist (pair '((diff-added pr-review-added) (diff-removed pr-review-removed)
+                  (diff-refine-added pr-review-refined-added) (diff-refine-removed pr-review-refined-removed)))
+    (face-remap-set-base (car pair) (cadr pair)))
   (setq buffer-read-only t)
   (outline-minor-mode 1)
   (pr-review--setup-context)
   (pr-review--annotate-diff-paths)
   (pr-review--mark-change-starts)
   (cl-loop with total = (length pr-review--summaries)
-           for heading in pr-review--summaries for i from 1
-           do (overlay-put heading 'position (format "%d/%d" i total)))
+           for (heading next) on pr-review--summaries for i from 1
+           do (overlay-put heading 'position (format "File %d/%d" i total))
+           do (overlay-put heading 'next next))
+  (add-hook 'post-command-hook #'pr-review--highlight-hunk nil t)
   (pr-review--refresh-summaries)
-  (add-hook 'window-size-change-functions #'pr-review--resize-diff nil t)
   (setq header-line-format '(:eval (pr-review--diff-context t))))
 
 (defun pr-review--status-header ()
@@ -2720,7 +3033,8 @@ With NEW-SIDE, map removed lines to their position in the new file."
   (if pr-review--side-by-side
       (progn (pr-review--cancel-job) (pr-review--ediff old new))
     (let ((source (current-buffer)) (url pr-review--url)
-          (head pr-review--head) (drafts pr-review--drafts))
+          (head pr-review--head) (drafts pr-review--drafts)
+          (reviewed (and whole-pr pr-review--reviewed)))
       (pr-review--show-patch
        "diff" (list "--find-renames" "--submodule=short" old new "--")
        (lambda ()
@@ -2728,7 +3042,7 @@ With NEW-SIDE, map removed lines to their position in the new file."
          (setq pr-review--title (buffer-local-value 'pr-review--title source)
                pr-review--status (buffer-local-value 'pr-review--status source)
                pr-review--url url pr-review--head head pr-review--drafts drafts
-               pr-review--whole-diff whole-pr
+               pr-review--whole-diff whole-pr pr-review--reviewed reviewed
                pr-review--diff-commit (when (and (not whole-pr) (equal old (concat new "^1"))) new)
                pr-review--diff-range (unless (or whole-pr pr-review--diff-commit)
                                        (cons old new)))
@@ -2808,7 +3122,9 @@ With NEW-SIDE, map removed lines to their position in the new file."
               (row "n / p" "Next/previous row (Evil: j / k)")
             (row "]c / [c" "Next/previous change")
             (row "M-n / M-p" "Next/previous hunk")
-            (row "C-c C-p" "Jump to file"))
+            (row "C-c C-p" "Jump to file")
+            (when pr-review--whole-diff
+              (row "x" "Toggle reviewed locally") (row "]r / [r" "Next/previous unreviewed file")))
           (when (derived-mode-p 'pr-review-list-mode) (row "C-c n / C-c p" "Next/previous page"))
           (when (derived-mode-p 'pr-review-history-mode) (row "C-c n" "Load more commits"))
           (unless (derived-mode-p 'pr-review-changes-mode 'pr-review-local-diff-mode)
@@ -2841,6 +3157,7 @@ With NEW-SIDE, map removed lines to their position in the new file."
           (section "Display")
           (if (derived-mode-p 'tabulated-list-mode)
               (row "C-c C-e" "Echo full row")
+            (row "C-c C-b" "Refine current hunk")
             (row "TAB" "Fold/unfold section (Evil: za)")
             (row "C-c TAB" "Fold/unfold all (Evil: zA)")
             (row "Shift-TAB" "Cycle files, headers, full diff"))
@@ -2926,6 +3243,9 @@ With NEW-SIDE, map removed lines to their position in the new file."
       "zA" #'pr-review-toggle-all-folds))
   (evil-define-key* '(normal motion) pr-review-diff-mode-map
     "gr" #'pr-review-refresh
+    "x" #'pr-review-toggle-reviewed
+    "]r" #'pr-review-next-unreviewed
+    "[r" #'pr-review-previous-unreviewed
     "S" #'pr-review-submit
     "q" #'quit-window))
 
