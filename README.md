@@ -13,15 +13,23 @@ Install `pr-review.el` with `M-x package-install-file`, or add it to your init f
 (require 'pr-review)
 ```
 
-An empty PR list shows **Loading pull requests…** or **Searching pull requests…**. When content is already visible, look in the buffer header for progress while opening a PR, finding a line’s history, loading commits or diffs, searching, or refreshing results. The indicator disappears when the request finishes, fails, or is cancelled.
+An empty PR list shows **Loading pull requests…** or **Searching pull requests…**. When content is already visible, look in the buffer header for progress while opening a PR, finding a line’s history, loading commits or diffs, searching, or refreshing results. A spinner appears for longer requests. The indicator disappears when the request finishes, fails, or is cancelled.
 
 ## Display and shortcuts
 
-Press `?` in a list or unified diff for shortcuts specific to that view. This also works in Evil Normal state, where it replaces backward search in these buffers.
+Press `?` in a list or unified diff for an aligned guide to navigation, review, submission and display shortcuts for that view. This also works in Evil Normal state, where it replaces backward search in these buffers.
 
-Tables highlight the current row and put titles and commit subjects before authors and dates. As the window narrows, the date disappears first, then the author. Commit hashes start at eight characters and expand to distinguish the loaded commits. Hover over a shortened field or press `\` to see the full row. Wrapped list entries use a hanging indent. To customize colors, run `M-x customize-group RET pr-review RET`.
+To show context-sensitive shortcuts at the start of the mode line, add this to your configuration:
 
-The PR list mode line highlights active filters and shows the state, result count, page (`P1`, `P2`, …), and repository. Only non-default sorting is labeled. The commit view shows the PR title, status, draft count, and **Ediff** when selected. Selecting rows in either commit list shows the number of commits in the range. In narrow windows, `[…]` indicates background work.
+```elisp
+(setq pr-review-show-shortcuts t)
+```
+
+Tables and unified PR diffs use the tab line for review context, leaving the header for column labels or the current file. Existing tab bars are left alone: context falls back to the mode line in lists and the file header in PR diffs. PR states use symbols and text, with ASCII fallbacks. Recent dates show elapsed time (for example, `2h ago`); hover for the timestamp or press `\` for the calendar date. Dates 90 days or older use `YYYY-MM-DD`.
+
+Tables highlight the current row and put titles and commit subjects before authors and dates. As the window narrows, the date disappears first, then the author. Commit hashes start at eight characters and expand to distinguish the loaded commits. Hover over a shortened field, or press `C-c C-e` (`M-x pr-review-show-row`) in any list to echo the complete row, including hidden fields and the full timestamp when available. This also works in terminals and Evil. Press `\` to expand all rows. Wrapped list entries use a hanging indent. To customize colors, run `M-x customize-group RET pr-review RET`.
+
+The PR list context highlights active filters and shows the state, result count, page (`P1`, `P2`, …), and repository. Only non-default sorting is labeled. The PR number and title appear alongside the status. **Changes requested** takes priority over **Approved** when space is tight. The commit mode line shows draft and mark counts, the number of selected commits, and **Ediff** when selected. In narrow windows, `[…]` indicates background work.
 
 ## Find the PR for a source line
 
@@ -49,13 +57,13 @@ In a PR commit list, branch history, or Dired history, use these keys (also in E
 | `U` | Clear all marks, including hidden ones |
 | `r` | Review the active selection first, otherwise all marks, otherwise prompt for an inclusive range |
 
-Marks appear with `*` beside the hash. They survive branch filter changes and loading more pages. The mode line counts marks and reports how many are hidden. For example, filter by title, press `M`, change the filter, mark more rows, then press `r`. Loading another page does not automatically mark it. Refreshing to a different branch tip clears marks.
+Marked rows are highlighted and show `✓` (or `*`) in a dedicated column before the hash. They survive branch filter changes and loading more pages. The mode line counts marks and reports how many are hidden. For example, filter by title, press `M`, change the filter, mark more rows, then press `r`. Loading another page does not automatically mark it. Refreshing to a different branch tip clears marks.
 
 Unfiltered selections and prompted ranges still compare endpoints, including intervening changes. For marks and filtered selections, consecutive commits use the normal range diff. Otherwise, `pr-review` replays each selected commit’s first-parent changes in ancestry order using a temporary Git index (`sh` and `mktemp` required). This leaves your branch, index, and working files untouched. Dired reviews stay limited to the original path. If a patch needs a skipped change and cannot apply, the review shows separate patches in one unified buffer instead. These combined and stacked views have no matching GitHub comparison for `C-c C-j`.
 
 ## Review local changes
 
-Run `M-x pr-review-changes` to list staged, unstaged and untracked files on disk. A partially staged file has two rows. The **Type** column uses Git status codes (`M` modified, `A` added, `D` deleted, `?` untracked). Renames appear as a deletion and an addition.
+Run `M-x pr-review-changes` to list staged, unstaged and untracked files on disk. Files are grouped by state with a count above each group. Headings are not selectable rows. A partially staged file has two rows. Long paths lose the outer directories first, keeping the filename and nearest parents visible. Press `C-c C-e` for the full path and state, or `\` for unshortened rows with individual state labels. The **Type** column uses color-coded Git status codes (`M` modified, `A` added, `D` deleted, `?` untracked). Renames appear as a deletion and an addition.
 
 Press `f` to show **all**, **staged**, **unstaged** or **untracked** rows without rerunning Git. `g` (`gr` in Evil) refreshes the list. Press `a` (`M-x pr-review-all-changes`) to review **all listed files in one unified diff**. For example, choose `f` → **unstaged**, then `a` to see every unstaged edit together. In the **all** view, file headers and `C-c C-p` jump targets include the state, so you can distinguish the staged and unstaged patches for the same file. Use `]c` / `[c` to move between changes and `q` to return.
 
@@ -98,19 +106,19 @@ On an uncached, unfiltered page, the list loads one window of PRs first (15–50
 
 Emacs keeps up to 32 recent repository lookups and complete pages in memory, even after you kill the list buffer. Pages less than 60 seconds old reopen without a GitHub request. Older pages stay visible during a background refresh and if it fails. Press `g` (`gr` in Evil) to refresh immediately, including after switching GitHub accounts. Changing the clone's remote URLs or `GH_REPO` selects a separate cache when you reopen the list.
 
-The mode line shows the current page. Changing or clearing a filter, changing the sort order, or switching between Open and Closed returns to page 1. The Author column shows the GitHub display name when available and the login otherwise. Author (name or login) and title filters match literal text, ignoring case. Filtered pages contain up to 100 matches: the package fetches more GitHub batches as needed. Filters with few matches can take longer because they scan more PRs.
+The PR list context shows the current page. Changing or clearing a filter, changing the sort order, or switching between Open and Closed returns to page 1. The Author column shows the GitHub display name when available and the login otherwise. Author (name or login) and title filters match literal text, ignoring case. Filtered pages contain up to 100 matches: the package fetches more GitHub batches as needed. Filters with few matches can take longer because they scan more PRs.
 
 For large repositories, use `login` (exact GitHub username) or `github-title` (GitHub phrase search). GitHub filters these before sending results, so Emacs requests only the selected page. GitHub search uses its own matching rules, can lag behind recent updates, and limits a query to the first 1,000 results. Use `author` or `title` for exhaustive substring matching.
 
-List loading, paging, sorting, filtering, and opening a PR by number run GitHub commands in the background. Local filter matches appear batch by batch and can be opened immediately. The mode line shows **Searching…** and the number of matches so far. Change pages once the search finishes, or choose a new filter or `clear` to replace it. If the search fails, the last complete list is restored.
+List loading, paging, sorting, filtering, and opening a PR by number run GitHub commands in the background. Local filter matches appear batch by batch and can be opened immediately. The header shows **Searching…** and the number of matches so far. Change pages once the search finishes, or choose a new filter or `clear` to replace it. If the search fails, the last complete list is restored.
 
 `my-feedback` shows open PRs where the signed-in `gh` account posted a conversation or review comment or requested changes, regardless of who opened the PR. An approval without a comment does not count. This looks at feedback history, not just the current review status. Selecting it from Closed switches to Open; switching to Closed clears it. Older feedback is checked in batches of up to ten PRs and cached until you refresh with `g`.
 
-`gh` resolves the GitHub repository from the clone. `RET` uses the repository already shown in the PR list. After a PR opens successfully, Emacs remembers its revisions for that clone until you refresh or restart Emacs, even if you kill the review buffer. Reopening a live, cached review skips revision checks. If you killed its buffer, Emacs checks for local revisions before rebuilding it. Otherwise, `RET` checks for the latest revisions and fetches any missing objects in the background. The mode line shows **Loading PR #…** while it waits. Opening a PR fetches missing commit objects without checking out a branch or changing your working tree. It prefers a matching SSH fetch remote, so your existing SSH key can be used. Otherwise Git fetches over HTTPS with `gh` available as a credential helper for that command only. Listing PRs still requires GitHub API authentication, even when fetching over SSH.
+`gh` resolves the GitHub repository from the clone. `RET` uses the repository already shown in the PR list. After a PR opens successfully, Emacs remembers its revisions for that clone until you refresh or restart Emacs, even if you kill the review buffer. Reopening a live, cached review skips revision checks. If you killed its buffer, Emacs checks for local revisions before rebuilding it. Otherwise, `RET` checks for the latest revisions and fetches any missing objects in the background. The header shows **Loading PR #…** while it waits. Opening a PR fetches missing commit objects without checking out a branch or changing your working tree. It prefers a matching SSH fetch remote, so your existing SSH key can be used. Otherwise Git fetches over HTTPS with `gh` available as a credential helper for that command only. Listing PRs still requires GitHub API authentication, even when fetching over SSH.
 
 The commit list and diff views show the PR's status: **Open**, **Closed**, or **Merged**. Open PRs also show **Approved** or **Changes requested** when any reviewer's latest approval or change request has that outcome; both labels can appear. These labels load in the background after the commit list opens. Press `g` (`gr` in Evil) to refresh in the background. In the PR list, it reloads the current page and shows **Refreshing list…**. In the commit list or unified diff, it shows **Refreshing PR status…** and updates the status in both views without changing the commits or inline drafts. Refreshing clears the relevant reopen cache; reopen the PR to review newer commits.
 
-Both lists show a **Date** column in `YYYY-MM-DD` format: the PR creation date in UTC and each commit’s author date in its recorded time zone. The commit list also shows the Git **Author** name. The existing list order is unchanged.
+The **Created** column uses the PR creation time in UTC. The commit **Date** column uses the author date in its recorded time zone, alongside the Git **Author** name. Both columns show relative dates for recent entries and calendar dates in plain text.
 
 In the commit list:
 
@@ -127,8 +135,10 @@ In the commit list:
 
 To review a range without prompts, select commit rows and press `r`. In Evil, press `V`, extend the selection with `j` or `k`, then press `r`. A range compares the top commit's first parent to the bottom commit (both rows are included). The first commit must be an ancestor of the last; any changes merged between those snapshots are included.
 
-- **Unified (default):** Git generates the patch in the background. Selecting another comparison from the same list cancels the previous one. File headers have a line above them. The diff header prioritizes the filename over directories, review status, and draft counts. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). In any unified review diff, `C-c TAB` (`M-x pr-review-toggle-all-folds`, Evil `zA`) collapses all files, or expands everything if all files are collapsed. `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
+- **Unified (default):** Git generates the patch in the background. Selecting another comparison from the same list cancels the previous one. The diff header prioritizes the filename over directories, review status, and draft counts. Use `]c` / `[c` to jump to the next or previous block of added or removed lines, skipping folded sections. `M-n` / `M-p` still jump between hunk headers. Press `TAB` on a file or hunk header to fold or unfold it (`za` in Evil). In any unified review diff, `C-c TAB` (`M-x pr-review-toggle-all-folds`, Evil `zA`) collapses all files, or expands everything if all files are collapsed. `Shift-TAB` cycles between file headers only, all headers, and the full diff. Press `q` to return to the commit list.
 - **Side by side:** Pick a changed file to see the before and after versions in Ediff. Use `n` / `p` in the Ediff control window to move between differences and `q` to return. Use unified view for binary files, submodules, renames, and permission-only changes.
+
+**File overview:** Press `C-c TAB` to collapse the diff into a list of files. Each heading shows a fold indicator, a path with the filename emphasized, and aligned columns for additions, deletions and draft counts (in brackets when present). Long paths keep the nearest directories that fit, both here and in the file header. The header shows the current file position and its counts, or totals when all files are folded. Counts refer to displayed patch sections, so staged and unstaged changes to the same file count separately. `TAB` expands the file at point.
 
 In a unified diff, press `C-c C-p` (`M-x pr-review-jump-to-file`) and type part of a filename or path. Select a match to unfold that file’s patch and jump to its first added or removed line in the current diff, without opening the working-tree file. For a patch with no changed lines, such as a pure rename, the jump stops at the file’s diff header. This works in Emacs and Evil.
 
@@ -138,7 +148,7 @@ Press `C-c C-j` (`M-x pr-review-visit-change`) in a PR or history diff to open t
 
 ### Plain-text view
 
-Press `\` (`M-x pr-review-plain-text-mode`) in the PR list, either commit list, or a unified diff to toggle plain text for that buffer. Lists keep the same colors, column order, and short hashes. Long subjects and names expand instead of being clipped, and hidden metadata appears at the end of the row. Diffs drop syntax coloring. Long lines wrap, and review commands such as `RET` and inline comments still work. Press `\` again to restore the normal view. This also works in Evil Normal state; Ediff keeps its own display.
+Press `\` (`M-x pr-review-plain-text-mode`) in the PR list, either commit list, or a unified diff to toggle plain text for that buffer. Lists keep the same colors, column order, and short hashes. Long subjects and names expand instead of being clipped, and hidden metadata appears at the end of the row. Diffs drop syntax coloring and show original Git file headers and metadata instead of compact summaries. Long lines wrap, and review commands such as `RET` and inline comments still work. Press `\` again to restore the normal view. This also works in Evil Normal state; Ediff keeps its own display.
 
 ### Evil keys
 
@@ -148,7 +158,7 @@ When Evil is enabled, the PR list, commit list, and unified diff start in Normal
 
 **Inline comments:** From the commit list, press `a` in unified view to open the whole PR. Move to a diff line and press `C-c C-c` (`M-x pr-review-comment-at-point`). To attach one comment to several lines, select them first (for example, with Evil’s linewise Visual mode, `V`), then press `C-c C-c`. The selection must stay in one hunk. Select removed lines separately from added or unchanged context lines.
 
-Repeat on as many lines, selections, or files as needed. To edit a draft, run the command again on the same line or range; clear the text to remove it. Drafts appear below the last commented line, with a vertical guide on each line and a fringe marker in graphical Emacs. Plain-text mode hides these annotations without deleting them. Drafts are kept in memory, not posted individually.
+Repeat on as many lines, selections, or files as needed. To edit a draft, run the command again on the same line or range; clear the text to remove it. Drafts appear in cards below the last commented line with a line number or range and an edit hint. Wrapping preserves code indentation, repeated spaces and explicit line breaks, and splits long tokens without changing the saved comment. Multiline ranges are underlined. Folding the file or hunk hides the card without deleting it. Graphical Emacs also shows a fringe marker. Plain-text mode hides these annotations without deleting them. Drafts are kept in memory, not posted individually.
 
 Press `S` (also in Evil) or run `M-x pr-review-submit` from the commit list or unified diff. Choose **Comment**, **Approve**, or **Request changes**, then confirm to send the review and all its inline drafts together. A review body is required for change requests and comments without inline drafts. Use `C-q C-j` to insert a newline in a body.
 
