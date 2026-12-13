@@ -71,7 +71,7 @@ Press `f` to show **all**, **staged**, **unstaged** or **untracked** rows withou
 
 `RET` loads only that row’s patch: staged compares `HEAD` to the index, unstaged compares the index to the working tree, and untracked shows the file as new. `q` returns to the list.
 
-Inside a local diff, press `RET` or `C-c C-j` (`pr-review-visit-change`) to open the working-tree file at the corresponding line. The header follows point and shows the state and path, for example `[unstaged] my-repo/src/main.el`. Removed lines jump to the deletion position. Staged patches use the index line number, so additional edits can shift the location. Deleted files are not recreated.
+Inside a local diff, press `Shift+RET` or `C-c C-j` (`pr-review-visit-change`) to open the working-tree file at the corresponding line. The header follows point and shows the state and path, for example `[unstaged] my-repo/src/main.el`. Removed lines jump to the deletion position. Staged patches use the index line number, so additional edits can shift the location. Deleted files are not recreated.
 
 To update several files at once, select rows with an Emacs region (`C-SPC` and move) or Evil Visual Line (`V` then `j` / `k`). Press `s` to stage the selected unstaged and untracked rows, or `u` to unstage the selected staged rows. Other rows are skipped. Without a selection, both keys act on the current row.
 
@@ -151,6 +151,10 @@ Review buffers use subtle addition and removal backgrounds and Emacs’s hunk-on
 In a unified diff, press `C-c C-p` (`M-x pr-review-jump-to-file`) and type part of a filename or path. Repeated paths in stacked patches have numbered choices. Select a match to unfold that file’s patch and jump to its first added or removed line in the current diff, without opening the working-tree file. For a patch with no changed lines, such as a pure rename, the jump stops at the file’s diff header. This works in Emacs and Evil.
 
 Press `C-c C-o` (`M-x pr-review-visit`) in a unified PR diff to open the PR overview on GitHub, whether you’re viewing one commit, a range, or the whole PR.
+
+In any unified diff, `C-RET` (`M-x pr-review-visit-before-file`) opens the read-only file **before** the change at the old-side line. For ranges this is the starting snapshot, for staged changes it is HEAD, and for unstaged changes it is the index. Deleted files are available; new files have no previous version.
+
+`RET` opens the reviewed file at the new-side line: the commit, range endpoint, PR head, combined replay tree, or individual commit in a stacked patch. These snapshots are read-only. Local staged patches use the index; unstaged and untracked patches open the working file. `Shift+RET` always opens the editable working-tree file (`C-u RET` if your terminal cannot distinguish Shift+Return). Later edits can shift the line number. Missing files are not recreated.
 
 Press `C-c C-j` (`M-x pr-review-visit-change`) in a PR or history diff to open the file at point on GitHub. From a hunk in a single-commit or whole-PR diff it also targets the line at point, except in a Dired merge patch where the local changes can be shown against several parents. A multi-commit range opens at the file header in the exact comparison: the first selected commit’s parent through the last selected commit.
 

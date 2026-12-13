@@ -1735,7 +1735,7 @@
                     ("f" . pr-review-changes-filter)
                     ("gr" . pr-review-changes) ("q" . quit-window))
                    (pr-review-local-diff-mode
-                    ("RET" . pr-review-visit-change) ("C-c C-j" . pr-review-visit-change)
+                    ("RET" . pr-review-visit-file) ("C-c C-j" . pr-review-visit-change)
                     ("za" . pr-review-toggle-fold) ("zA" . pr-review-toggle-all-folds))
                    (pr-review-history-mode
                     ("j" . evil-next-line) ("k" . evil-previous-line)
@@ -2252,7 +2252,10 @@ esac\n" nil "gh" nil 'silent)
               (progn
                 (should (derived-mode-p 'pr-review-history-diff-mode))
                 (should (string-search "+first\n+third" (buffer-string)))
-                (should-not (string-search "other.txt" (buffer-string))))
+                (should-not (string-search "other.txt" (buffer-string)))
+                (search-forward "+third")
+                (should (equal (pr-review--snapshot (pr-review--change-revision) "file.txt" nil)
+                               "original\nfirst\nthird\n")))
             (kill-buffer)))))))
 
 (ert-deftest pr-review-selected-commits-stack-when-skipped-change-is-required ()
@@ -2273,6 +2276,10 @@ esac\n" nil "gh" nil 'silent)
                 (should (string-search "+first" (buffer-string)))
                 (should (string-search "+replacement" (buffer-string)))
                 (should-not (string-search "+second" (buffer-string)))
+                (search-forward "+first")
+                (should (equal (pr-review--change-revision) first))
+                (search-forward "+replacement")
+                (should (equal (pr-review--change-revision) third))
                 (should-error (pr-review--visit-github-change odd-file) :type 'user-error))
             (kill-buffer)))))))
 
@@ -2313,6 +2320,68 @@ esac\n" nil "gh" nil 'silent)
                 (should (string-search "+second" (buffer-string)))
                 (should-not (string-search "base only" (buffer-string))))))
         (dolist (buffer (list name diff)) (when (get-buffer buffer) (kill-buffer buffer)))))))
+
+(ert-deftest pr-review-diff-return-overrides-diff-goto-source ()
+  (dolist (mode '(pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode))
+    (with-temp-buffer
+      (funcall mode)
+      (let ((minor-mode-map-alist
+             (cons (cons t (define-keymap "RET" #'diff-goto-source)) minor-mode-map-alist)))
+        (should (eq (key-binding (kbd "RET")) #'pr-review-visit-file))
+        (should (eq (key-binding (kbd "<return>")) #'pr-review-visit-file))
+        (should (eq (key-binding (kbd "S-<return>")) #'pr-review-visit-working-file))))))
+
+(ert-deftest pr-review-visit-reviewed-and-working-files ()
+  (pr-review-test--with-history
+    (write-region "original\nstaged\n" nil "file.txt")
+    (pr-review--git "add" "file.txt")
+    (write-region "original\nworking\n" nil "file.txt")
+    (dolist (kind '(commit range history whole staged))
+      (save-window-excursion
+        (with-temp-buffer
+          (if (eq kind 'staged)
+              (progn
+                (insert (propertize (pr-review--git "diff" "--cached") 'pr-review-state 'staged))
+                (pr-review-local-diff-mode))
+            (insert (pr-review--git "diff" fork first))
+            (if (eq kind 'history) (pr-review-history-diff-mode) (pr-review-diff-mode))
+            (setq pr-review--head (if (eq kind 'whole) first base)
+                  pr-review--diff-commit (when (memq kind '(commit history)) first)
+                  pr-review--diff-range (when (eq kind 'range) (cons fork first))))
+          (goto-char (point-min))
+          (let ((value (if (eq kind 'staged) "staged" "first")))
+            (search-forward (concat "+" value))
+            (save-current-buffer
+              (call-interactively (key-binding (kbd "C-<return>")))
+              (unwind-protect
+                  (progn (should buffer-read-only) (should-not buffer-file-name)
+                         (should (equal (buffer-string) "original\n")))
+                (kill-buffer)))
+            (dolist (key '("RET" "S-<return>"))
+              (save-current-buffer
+                (call-interactively (key-binding (kbd key)))
+                (unwind-protect
+                    (progn
+                      (should (= 2 (line-number-at-pos)))
+                      (if (equal key "RET")
+                          (progn (should buffer-read-only) (should-not buffer-file-name)
+                                 (should (looking-at-p value)))
+                        (should buffer-file-name) (should (looking-at-p "working"))))
+                  (kill-buffer))))))))))
+
+(ert-deftest pr-review-before-file-deleted-and-added ()
+  (pr-review-test--with-history
+    (save-window-excursion
+      (with-temp-buffer
+        (insert (pr-review--git "diff" first head))
+        (pr-review-diff-mode)
+        (goto-char (point-min))
+        (search-forward "-removed")
+        (save-current-buffer
+          (pr-review-visit-before-file)
+          (unwind-protect (should (looking-at-p "removed")) (kill-buffer)))
+        (search-forward "+second")
+        (should-error (pr-review-visit-before-file) :type 'user-error)))))
 
 (ert-deftest pr-review-local-ret-visits-working-tree-line-and-shows-path ()
   (pr-review-test--with-history

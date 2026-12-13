@@ -150,7 +150,7 @@
 (defvar-local pr-review--drafts nil) ; A cell shared by the PR's commit list and diffs.
 (defvar-local pr-review--reviewed nil) ; Shared (file count . reviewed path table).
 (defvar-local pr-review--marks nil) ; Full commit IDs in this list.
-(defvar-local pr-review--selected-diff nil)
+(defvar-local pr-review--selected-diff nil) ; Replay tree ID or `stacked'.
 (defvar-local pr-review--whole-diff nil)
 (defvar-local pr-review--diff-commit nil) ; Single PR commit or newest Dired history commit.
 (defvar-local pr-review--diff-files nil)
@@ -2158,16 +2158,75 @@ Jump to the line when possible.  GitHub ranges open at the file header."
         (pr-review--visit-local-change path)
       (pr-review--visit-github-change path))))
 
-(defun pr-review--visit-local-change (path)
-  "Open PATH at the new-side line, even when point is on a removal."
+(defun pr-review--change-revision ()
+  "Return the displayed revision, an empty string for index, or nil for disk."
+  (cond
+   ((derived-mode-p 'pr-review-local-diff-mode)
+    (when (eq (get-text-property (point) 'pr-review-state) 'staged) ""))
+   ((eq pr-review--selected-diff 'stacked)
+    (save-excursion
+      (save-restriction
+        (widen)
+        (unless (re-search-backward "^commit \\([[:xdigit:]]+\\)" nil t)
+          (user-error "No commit for this patch"))
+        (match-string-no-properties 1))))
+   (t (or pr-review--selected-diff (cdr pr-review--diff-range)
+          pr-review--diff-commit pr-review--head (user-error "No revision for this diff")))))
+
+(defun pr-review-visit-file (&optional working-tree)
+  "Visit the file at point as reviewed, or its WORKING-TREE version."
+  (interactive "P" pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode)
+  (let ((path (or (pr-review--diff-path-at-point) (user-error "Move to a changed file"))))
+    (pr-review--visit-local-change path (unless working-tree (pr-review--change-revision)))))
+
+(defun pr-review-visit-before-file ()
+  "Visit the read-only preimage of the current file at its old-side line."
+  (interactive nil pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode)
+  (let* ((path (or (pr-review--diff-path-at-point) (user-error "Move to a changed file")))
+         (state (get-text-property (point) 'pr-review-state))
+         ;; The patch identifies the exact parent blob even for merges,
+         ;; renames, replayed selections and repeated paths in stacked diffs.
+         (blob (save-excursion
+                 (save-restriction
+                   (widen)
+                   (end-of-line)
+                   (unless (re-search-backward "^diff --git " nil t) (user-error "No patch header"))
+                   (let ((end (next-single-property-change (point) 'pr-review-path nil (point-max))))
+                     (when (re-search-forward "^index \\([[:xdigit:]]+\\)\\.\\." end t)
+                       (match-string-no-properties 1)))))))
+    (when (or (eq state 'untracked) (and blob (string-match-p "\\`0+\\'" blob)))
+      (user-error "No previous version of %s (new file)" path))
+    ;; Pure renames and mode-only changes have no index line: content is identical.
+    (pr-review--visit-local-change
+     path (or blob (pcase state ('unstaged "") ('staged "HEAD") (_ (pr-review--change-revision))))
+     t blob)))
+
+(defun pr-review-visit-working-file ()
+  "Visit the working-tree file at the current change."
+  (interactive nil pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode)
+  (pr-review-visit-file t))
+
+(defun pr-review--visit-local-change (path &optional revision before blob)
+  "Visit PATH in REVISION or on disk.  BEFORE uses the old line and optional BLOB."
   (let ((file (expand-file-name (concat "./" path)))
         (line (save-excursion
                 (beginning-of-line)
                 (when (looking-at-p "@@ ") (forward-line 1))
-                (nth 2 (pr-review--line-anchor t)))))
-    (unless (file-regular-p file)
-      (user-error "No working-tree file to visit: %s" path))
-    (find-file file)
+                (nth 2 (pr-review--line-anchor (if before 'old t))))))
+    (if revision
+        (let* ((contents (pr-review--snapshot revision path nil blob))
+               (label (if (string-empty-p revision) "index" (truncate-string-to-width revision 12)))
+               (buffer (generate-new-buffer (format "*PR %s%s: %s*" (if before "before " "") label path))))
+          (with-current-buffer buffer
+            (insert contents)
+            (let ((buffer-file-name file) (enable-local-variables nil)) (set-auto-mode))
+            (goto-char (point-min))
+            (set-buffer-modified-p nil)
+            (view-mode 1))
+          (pop-to-buffer buffer))
+      (unless (file-regular-p file)
+        (user-error "No working-tree file to visit: %s" path))
+      (find-file file))
     (when line
       (widen)
       (goto-char (point-min))
@@ -2293,7 +2352,7 @@ git write-tree"
            (dolist (var '(pr-review--title pr-review--status pr-review--url pr-review--head pr-review--drafts))
              (set var (buffer-local-value var source)))
            (pr-review--update-loading))
-         (setq pr-review--selected-diff t
+         (setq pr-review--selected-diff (if stacked 'stacked tree)
                mode-line-process (format " [%d commits: %s]" (length commits)
                                          (if stacked "separate patches" "combined")))
          (when stacked (message "Selected changes conflict; showing separate patches")))))))
@@ -2408,7 +2467,7 @@ If the file has no changed lines, jump to its diff header instead."
 
 (defun pr-review--line-anchor (&optional new-side)
   "Return (PATH SIDE LINE) for the diff line at point, or nil.
-With NEW-SIDE, map removed lines to their position in the new file."
+With NEW-SIDE t, map removals to the new file; with `old', map additions to the old file."
   (save-excursion
     (save-restriction
       (widen)
@@ -2421,7 +2480,7 @@ With NEW-SIDE, map removed lines to their position in the new file."
                    (looking-at "@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)? +[+]\\([0-9]+\\)"))
           (let ((old (string-to-number (match-string 1)))
                 (new (string-to-number (match-string 2)))
-                (left (and (not new-side) (eq kind ?-))))
+                (left (or (eq new-side 'old) (and (not new-side) (eq kind ?-)))))
             (forward-line 1)
             (while (< (point) target)
               (pcase (char-after)
@@ -2943,13 +3002,18 @@ With NEW-SIDE, map removed lines to their position in the new file."
 
 (defvar-keymap pr-review-local-diff-mode-map
   :parent diff-mode-map
-  "RET" #'pr-review-visit-change
   "C-c C-j" #'pr-review-visit-change
   "q" #'quit-window
   "<remap> <diff-apply-hunk>" #'undefined)
 
 (dolist (map (list pr-review-diff-mode-map pr-review-local-diff-mode-map
                    pr-review--history-view-mode-map pr-review-history-diff-mode-map))
+  ;; Evil Collection can bind RET in a higher-priority diff minor mode.
+  (keymap-set map "<remap> <diff-goto-source>" #'pr-review-visit-file)
+  (keymap-set map "<return>" #'pr-review-visit-file)
+  (keymap-set map "RET" #'pr-review-visit-file)
+  (keymap-set map "C-<return>" #'pr-review-visit-before-file)
+  (keymap-set map "S-<return>" #'pr-review-visit-working-file)
   (keymap-set map "TAB" #'pr-review-toggle-fold)
   (keymap-set map "<tab>" #'pr-review-toggle-fold)
   (keymap-set map "<backtab>" #'pr-review--cycle-folds)
@@ -3061,10 +3125,10 @@ With NEW-SIDE, map removed lines to their position in the new file."
         (push (cons (pop fields) status) files)))
     (nreverse files)))
 
-(defun pr-review--snapshot (revision file absent)
+(defun pr-review--snapshot (revision file absent &optional blob)
   (if absent
       ""
-    (let ((contents (pr-review--git "cat-file" "blob" (concat revision ":" file))))
+    (let ((contents (pr-review--git "cat-file" "blob" (or blob (concat revision ":" file)))))
       (when (string-search "\0" contents)
         (user-error "Use unified view for binary files"))
       contents)))
@@ -3145,8 +3209,11 @@ With NEW-SIDE, map removed lines to their position in the new file."
             (row "RET" "File diff") (row "a" "Diff all listed files")
             (row "s / u" "Stage/unstage files (row or selection)")
             (row "f" "All / staged / unstaged / untracked"))
-           ((derived-mode-p 'pr-review-local-diff-mode) (row "RET / C-c C-j" "Visit working-tree file at change"))
-           (t (row "C-c C-j" "Open change on GitHub")))
+           (t (row "RET" "Visit reviewed file")
+              (row "C-RET" "Visit file before change")
+              (row "S-RET" "Visit working-tree file")
+              (row "C-c C-j" (if (derived-mode-p 'pr-review-local-diff-mode)
+                                 "Visit working-tree file" "Open change on GitHub"))))
           (when (derived-mode-p 'pr-review-list-mode 'pr-review-mode 'pr-review-diff-mode
                                 'pr-review-branch-mode 'pr-review-changes-mode)
             (row "g" "Refresh (Evil: gr)"))
@@ -3233,10 +3300,13 @@ With NEW-SIDE, map removed lines to their position in the new file."
     "s" #'pr-review-stage-file
     "u" #'pr-review-unstage-file)
   (evil-define-key* '(normal motion) pr-review-local-diff-mode-map
-    (kbd "RET") #'pr-review-visit-change
     "q" #'quit-window)
   (dolist (map (list pr-review-diff-mode-map pr-review-local-diff-mode-map pr-review-history-diff-mode-map))
     (evil-define-key* '(normal motion) map
+      (kbd "<return>") #'pr-review-visit-file
+      (kbd "RET") #'pr-review-visit-file
+      (kbd "C-<return>") #'pr-review-visit-before-file
+      (kbd "S-<return>") #'pr-review-visit-working-file
       "]c" #'pr-review-next-change
       "[c" #'pr-review-previous-change
       "za" #'pr-review-toggle-fold
