@@ -1,6 +1,6 @@
 # PR Review for Emacs
 
-Review a GitHub pull request from a local clone without checking it out. Compare a single commit, a range of commits, or the whole PR in a unified diff or side-by-side Ediff.
+Review a GitHub pull request from a local clone without checking it out. Compare a single commit, a range, selected commits, or the whole PR in a unified diff or side-by-side Ediff.
 
 ## Setup
 
@@ -34,9 +34,24 @@ Uncommitted lines (including unsaved edits) have no PR. The command reports when
 Run `M-x pr-review-branch-commits` in a local clone to list commits reachable from `HEAD`, newest first. This includes merged history, not just commits ahead of the upstream branch. No GitHub connection is needed.
 
 - `RET` opens a commit’s unified diff across all files. `q` returns to the list.
-- `r` compares an inclusive range. Select rows or choose the older commit first and the newer one second. Filters hide rows, not intervening changes in a range.
+- `r` reviews the selected rows. With a filter active, only the visible rows in the selection are included. For example, filter by author, then use `V`, `j`/`k`, and `r` in Evil to review just that author’s commits.
 - `f` searches the full history by author name or title (case-insensitive substring). Choose **clear** to reset.
 - `C-c n` loads older commits from the same snapshot, up to 200 at a time. `g` (`gr` in Evil) refreshes from `HEAD` and retains the filter.
+
+## Review nonconsecutive commits
+
+In a PR commit list, branch history, or Dired history, use these keys (also in Evil):
+
+| Key | Action |
+|---|---|
+| `m` / `u` | Mark / unmark the current commit and advance one row |
+| `M` | Mark all visible, loaded commits, keeping any hidden marks |
+| `U` | Clear all marks, including hidden ones |
+| `r` | Review the active selection first, otherwise all marks, otherwise prompt for an inclusive range |
+
+Marks appear with `*` beside the hash. They survive branch filter changes and loading more pages. The mode line counts marks and reports how many are hidden. For example, filter by title, press `M`, change the filter, mark more rows, then press `r`. Loading another page does not automatically mark it. Refreshing to a different branch tip clears marks.
+
+Unfiltered selections and prompted ranges still compare endpoints, including intervening changes. For marks and filtered selections, consecutive commits use the normal range diff. Otherwise, `pr-review` replays each selected commit’s first-parent changes in ancestry order using a temporary Git index (`sh` and `mktemp` required). This leaves your branch, index, and working files untouched. Dired reviews stay limited to the original path. If a patch needs a skipped change and cannot apply, the review shows separate patches in one unified buffer instead. These combined and stacked views have no matching GitHub comparison for `C-c C-j`.
 
 ## Review local changes
 
@@ -58,7 +73,7 @@ In Dired, put point on a file or directory and run `M-x pr-review-dired-history`
 
 History loads in the background, 200 commits at a time. Press `C-c n` (`M-x pr-review-history-next-page`) to append older commits. Pages use the `HEAD` from when you opened history. Reopen history from Dired to see new commits.
 
-To compare a range in Dired history, select rows and press `r` (`M-x pr-review-range`). In Evil, use `V` to select rows, then press `r`. Without a selection, choose the older commit first and the newer commit second. Both endpoints are included, and the diff stays limited to the original file or directory. The older commit must be an ancestor of the newer one.
+To compare a range in Dired history, select rows and press `r` (`M-x pr-review-range`). In Evil, use `V` to select rows, then press `r`. Without a selection or marks, choose the older commit first and the newer commit second. Both endpoints are included, and the diff stays limited to the original file or directory. The older commit must be an ancestor of the newer one.
 
 In the history list or its unified diff, `C-c C-o` uses `gh` to look up the PR for the selected commit, or the newest commit in a displayed range. If GitHub reports several PRs, choose one; if it reports none, no browser page opens.
 
@@ -103,7 +118,7 @@ In the commit list:
 | --- | --- |
 | `n` / `p` | Move to the next or previous commit |
 | `RET` | Compare the selected commit against its first parent |
-| `r` | Review the highlighted commit rows, or pick the first and last commits if nothing is selected |
+| `r` | Review highlighted rows, marked commits, or a prompted range |
 | `g` | Refresh the PR status (also available in unified diff) |
 | `a` | Compare the PR head against the merge base |
 | `v` | Toggle the view for the next comparison |

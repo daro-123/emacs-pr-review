@@ -1694,6 +1694,8 @@
                     ("C-c C-o" . pr-review-visit)
                     ("S" . pr-review-submit) ("q" . quit-window))
                    (pr-review-branch-mode
+                    ("m" . pr-review-mark) ("M" . pr-review-mark-all)
+                    ("u" . pr-review-unmark) ("U" . pr-review-unmark-all)
                     ("RET" . pr-review-history-commit) ("r" . pr-review-range)
                     ("f" . pr-review-branch-filter) ("gr" . pr-review-branch-commits))
                    (pr-review-changes-mode
@@ -2142,6 +2144,101 @@ esac\n" nil "gh" nil 'silent)
       (let ((table (buffer-string)))
         (pr-review-plain-text-mode 1)
         (should (equal table (buffer-string)))))))
+
+(ert-deftest pr-review-filtered-region-and-hidden-marks-exclude-skipped-commits ()
+  (pr-review-test--with-history
+    (pr-review--git "checkout" "-q" "feature")
+    (write-region "third\n" nil "third.txt")
+    (let* ((third (pr-review-test--commit "Third pick"))
+           (name (format "*Branch History: %s*" default-directory))
+           (diff (concat name " diff")))
+      (write-region "staged\n" nil "file.txt" t)
+      (pr-review--git "add" "file.txt")
+      (write-region "unstaged\n" nil "file.txt" t)
+      (let ((index (pr-review--git "write-tree")) (work (pr-review--git "diff")))
+        (unwind-protect
+            (save-window-excursion
+              (with-temp-buffer
+                (pr-review-branch-commits)
+                (pr-review-test--wait (current-buffer)))
+              (with-current-buffer name
+                (goto-char (point-min))
+                (pr-review-mark)
+                (should (equal head (tabulated-list-get-id)))
+                (pr-review-branch-filter 'title "First")
+                (pr-review-test--wait (current-buffer))
+                (pr-review-mark-all)
+                (should (equal " 2 marked (1 hidden)" (pr-review--marked-count)))
+                (pr-review-range)
+                (pr-review-test--wait (current-buffer))
+                (with-current-buffer diff
+                  (should (string-search "combined" mode-line-process))
+                  (should (string-search "+first" (buffer-string)))
+                  (should (string-search "+third" (buffer-string)))
+                  (should-not (string-search "+second" (buffer-string)))
+                  (should (equal pr-review--diff-commit third))
+                  (kill-buffer))
+                (pr-review-branch-filter 'clear)
+                (pr-review-test--wait (current-buffer))
+                (goto-char (point-min))
+                (should (equal "*" (get-text-property (+ (point) 8) 'display)))
+                (pr-review-unmark)
+                (should (equal (hash-table-keys pr-review--marks) (list first)))
+                (pr-review-mark)
+                (pr-review-branch-filter 'title "ir") ; Third and First.
+                (pr-review-test--wait (current-buffer))
+                (goto-char (point-min))
+                (push-mark (line-beginning-position 3) t t)
+                (let ((transient-mark-mode t)) (pr-review-range))
+                (pr-review-test--wait (current-buffer))
+                (with-current-buffer diff
+                  (should (string-search "+first" (buffer-string)))
+                  (should (string-search "+third" (buffer-string)))
+                  (should-not (string-search "+second" (buffer-string))))
+                (pr-review-unmark-all)
+                (should-not (pr-review--marked-count))
+                (should (equal index (pr-review--git "write-tree")))
+                (should (equal work (pr-review--git "diff")))))
+          (dolist (buf (list name diff)) (when (get-buffer buf) (kill-buffer buf))))))))
+
+(ert-deftest pr-review-marked-history-limits-combined-patch-to-dired-path ()
+  (pr-review-test--with-sync-history
+    (pr-review--git "checkout" "-q" "feature")
+    (write-region "third\n" nil "file.txt" t)
+    (write-region "unrelated\n" nil "other.txt")
+    (let ((third (pr-review-test--commit "Third")))
+      (save-window-excursion
+        (with-temp-buffer
+          (pr-review-history-mode)
+          (setq pr-review--history-path "file.txt")
+          (pr-review--review-commits (list third first))
+          (unwind-protect
+              (progn
+                (should (derived-mode-p 'pr-review-history-diff-mode))
+                (should (string-search "+first\n+third" (buffer-string)))
+                (should-not (string-search "other.txt" (buffer-string))))
+            (kill-buffer)))))))
+
+(ert-deftest pr-review-selected-commits-stack-when-skipped-change-is-required ()
+  (pr-review-test--with-sync-history
+    (pr-review--git "checkout" "-q" "feature")
+    (write-region "replacement\n" nil odd-file)
+    (let ((third (pr-review-test--commit "Replace second")))
+      (save-window-excursion
+        (with-temp-buffer
+          (pr-review-mode)
+          (setq pr-review--url "https://github.com/test/project/pull/42" pr-review--head third)
+          (pr-review--review-commits (list third first))
+          (unwind-protect
+              (progn
+                (should (derived-mode-p 'pr-review-diff-mode))
+                (should (equal pr-review--head third))
+                (should (string-search "separate patches" mode-line-process))
+                (should (string-search "+first" (buffer-string)))
+                (should (string-search "+replacement" (buffer-string)))
+                (should-not (string-search "+second" (buffer-string)))
+                (should-error (pr-review--visit-github-change odd-file) :type 'user-error))
+            (kill-buffer)))))))
 
 (ert-deftest pr-review-branch-history-filters-pages-and-compares-snapshots ()
   (pr-review-test--with-history

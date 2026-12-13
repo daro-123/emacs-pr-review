@@ -74,6 +74,8 @@
   "Loaded PR revisions and display metadata, keyed by (clone root . PR URL).")
 (defvar pr-review--status-refreshes (make-hash-table :test #'equal))
 (defvar-local pr-review--drafts nil) ; A cell shared by the PR's commit list and diffs.
+(defvar-local pr-review--marks nil) ; Full commit IDs in this list.
+(defvar-local pr-review--selected-diff nil)
 (defvar-local pr-review--whole-diff nil)
 (defvar-local pr-review--diff-commit nil) ; Single PR commit or newest Dired history commit.
 (defvar-local pr-review--diff-files nil)
@@ -704,6 +706,10 @@ output buffer is only valid during CALLBACK.  Pass ALSO-SUCCESS to
                       fields tabulated-list-format))
           ;; Ordinary spaces scale with text zoom, unlike display-space padding.
           (remove-list-of-text-properties start (point) '(display)))))
+    (when (and pr-review--marks (gethash id pr-review--marks))
+      (let ((end (+ start (cadr (aref tabulated-list-format 0)))))
+        (add-face-text-property start end 'highlight)
+        (put-text-property end (1+ end) 'display (propertize "*" 'face 'warning))))
     (add-text-properties start (point) `(tabulated-list-id ,id tabulated-list-entry ,columns))))
 
 (defun pr-review--init-table-layout ()
@@ -1427,6 +1433,7 @@ without following it across renames.  Press RET to see a commit's patch."
              (cond (path (pr-review-history-mode))
                    ((derived-mode-p 'pr-review-branch-mode) (setq tabulated-list-entries nil))
                    (t (pr-review-branch-mode)))
+             (unless (equal tip pr-review--history-tip) (setq pr-review--marks nil))
              (setq default-directory root pr-review--history-path path pr-review--history-tip tip
                    pr-review--history-filter filter))
            (pr-review--display-history-page page more file)))))))
@@ -1436,6 +1443,7 @@ without following it across renames.  Press RET to see a commit's patch."
   (let ((old-format tabulated-list-format))
     (setq pr-review--history-more more
           mode-line-process '((:eval (pr-review--selection-count))
+                              (:eval (pr-review--marked-count))
                               (:eval (when pr-review--history-filter
                                        (format " [%s: %s]" (car pr-review--history-filter)
                                                (cdr pr-review--history-filter))))
@@ -1507,6 +1515,42 @@ without following it across renames.  Press RET to see a commit's patch."
     (if (zerop n) ""
       (propertize (format " · %d draft%s" n (if (= n 1) "" "s")) 'face 'warning))))
 
+(defun pr-review--update-marks (ids mark)
+  (unless pr-review--marks (setq pr-review--marks (make-hash-table :test #'equal)))
+  (dolist (id ids)
+    (if mark (puthash id t pr-review--marks) (remhash id pr-review--marks)))
+  (tabulated-list-print t)
+  (force-mode-line-update))
+
+(defun pr-review-mark ()
+  "Mark this commit and advance one row."
+  (interactive nil pr-review-mode pr-review-history-mode)
+  (pr-review--update-marks (list (or (tabulated-list-get-id) (user-error "No commit here"))) t)
+  (forward-line 1))
+
+(defun pr-review-unmark ()
+  "Unmark this commit and advance one row."
+  (interactive nil pr-review-mode pr-review-history-mode)
+  (pr-review--update-marks (list (or (tabulated-list-get-id) (user-error "No commit here"))) nil)
+  (forward-line 1))
+
+(defun pr-review-mark-all ()
+  "Mark all loaded, visible commits, retaining hidden marks."
+  (interactive nil pr-review-mode pr-review-history-mode)
+  (pr-review--update-marks (mapcar #'car tabulated-list-entries) t))
+
+(defun pr-review-unmark-all ()
+  "Clear all marks, including hidden ones."
+  (interactive nil pr-review-mode pr-review-history-mode)
+  (setq pr-review--marks nil)
+  (tabulated-list-print t)
+  (force-mode-line-update))
+
+(defun pr-review--marked-count ()
+  (when-let* ((marks pr-review--marks) (n (hash-table-count marks)) ((> n 0)))
+    (let ((hidden (- n (cl-count-if (lambda (row) (gethash (car row) marks)) tabulated-list-entries))))
+      (format " %d marked%s" n (if (> hidden 0) (format " (%d hidden)" hidden) "")))))
+
 (defun pr-review--selection-count ()
   "Show the number of selected commit rows, including partial endpoints."
   (when (use-region-p)
@@ -1518,7 +1562,7 @@ without following it across renames.  Press RET to see a commit's patch."
   "Keep selection and draft feedback visible ahead of long titles."
   (let* ((n (length tabulated-list-entries))
          (selected (pr-review--selection-count))
-         (details (concat (pr-review--draft-count)
+         (details (concat (pr-review--marked-count) (pr-review--draft-count)
                           (when pr-review--side-by-side " · Ediff")))
          ;; Leave space for the mode name and the user's other mode-line segments.
          (room (- (window-body-width) (string-width mode-name) 20
@@ -1735,6 +1779,7 @@ Jump to the line when possible.  GitHub ranges open at the file header."
 
 (defun pr-review--visit-github-change (path)
   "Open PATH in the corresponding GitHub diff."
+  (when pr-review--selected-diff (user-error "This selection has no GitHub comparison"))
   (let* ((history (derived-mode-p 'pr-review-history-diff-mode))
          (page (cond (pr-review--diff-range (pr-review--compare-url-path pr-review--diff-range))
                      (pr-review--diff-commit
@@ -1815,11 +1860,98 @@ Jump to the line when possible.  GitHub ranges open at the file header."
   (let ((oid (or (tabulated-list-get-id) (user-error "No commit on this row"))))
     (pr-review--compare (concat oid "^1") oid)))
 
+(defconst pr-review--replay-script
+  "set -eu
+dir=$(mktemp -d)
+trap 'rm -rf -- \"$dir\"' EXIT
+export GIT_INDEX_FILE=\"$dir/index\"
+path=$1; shift
+git read-tree \"$1\"
+while [ $# -gt 0 ]; do
+  git --literal-pathspecs diff --ignore-submodules=none --submodule=short --binary --no-renames --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ \"$1\" \"$2\" -- ${path:+\"$path\"} >\"$dir/patch\"
+  if [ -s \"$dir/patch\" ]; then
+    git apply --cached --whitespace=nowarn \"$dir/patch\" || exit 0
+  fi
+  shift 2
+done
+git write-tree"
+  "Apply parent/commit pairs to a private index.  Empty output means conflict.")
+
+(defun pr-review--selected-patch (pairs tree)
+  "Compare the first parent in PAIRS to TREE, or stack patches on conflict."
+  (let* ((old (caar pairs)) (commits (mapcar #'cdr pairs))
+         (history (derived-mode-p 'pr-review-history-mode))
+         (source (current-buffer)) (stacked (string-empty-p tree)))
+    (if (and pr-review--side-by-side (not stacked))
+        (pr-review--ediff old tree)
+      (pr-review--show-patch
+       (if stacked "show" "diff")
+       (append (if stacked
+                   (append '("--no-walk=unsorted" "--format=medium" "--diff-merges=first-parent") commits)
+                 (list old tree))
+               '("--") (when pr-review--history-path (list pr-review--history-path)))
+       (lambda ()
+         (if history
+             (progn (pr-review-history-diff-mode) (setq pr-review--diff-commit (car (last commits))))
+           (pr-review-diff-mode)
+           (dolist (var '(pr-review--status pr-review--url pr-review--head pr-review--drafts))
+             (set var (buffer-local-value var source)))
+           (pr-review--update-loading))
+         (setq pr-review--selected-diff t
+               mode-line-process (format " [%d commits: %s]" (length commits)
+                                         (if stacked "separate patches" "combined")))
+         (when stacked (message "Selected changes conflict; showing separate patches")))))))
+
+(defun pr-review--review-commits (ids)
+  "Review exactly IDS, in ancestry order regardless of marking order."
+  (let ((history (derived-mode-p 'pr-review-history-mode)))
+    (if (null (cdr ids))
+        (if history (pr-review--history-patch (car ids))
+          (pr-review--compare (concat (car ids) "^1") (car ids)))
+      ;; Bound the topology walk at the common ancestor, including it if selected.
+      (let ((base (string-trim (apply #'pr-review--git "merge-base" "--octopus" ids)))
+            (wanted (make-hash-table :test #'equal)))
+        (dolist (id ids) (puthash id t wanted))
+        (pr-review--background
+         "Ordering selected commits…"
+         (append '("git" "rev-list" "--topo-order" "--parents") ids (list "--not" (concat base "^@")))
+         (lambda (output)
+           (let (pairs)
+             (dolist (line (split-string output "\n" t))
+               (pcase-let ((`(,id ,parent . ,_) (split-string line)))
+                 (when (gethash id wanted)
+                   (push (cons (or parent (string-trim (pr-review--git "hash-object" "-t" "tree" "--stdin"))) id)
+                         pairs))))
+             (unless (= (length pairs) (length ids)) (user-error "Missing selected commits"))
+             (if (cl-loop for (a b) on pairs while b always (equal (cdr a) (car b)))
+                 (let ((first (cdar pairs)) (last (cdr (car (last pairs)))))
+                   (if history (pr-review--history-patch last first)
+                     (pr-review--compare (caar pairs) last)))
+               (pr-review--background
+                "Combining selected commits…"
+                (append (list "sh" "-c" pr-review--replay-script "pr-review" (or pr-review--history-path ""))
+                        (cl-loop for (parent . id) in pairs append (list parent id)))
+                (lambda (tree) (pr-review--selected-patch pairs (string-trim tree))))))))))))
+
 (defun pr-review-range ()
-  "Review an inclusive range of commits.
-Use the endpoints of the active region, or prompt for both commits.
-In Dired history, limit the diff to the original file or directory."
+  "Review the region, marked commits, or a prompted inclusive range.
+Filtered regions include only visible rows.  Marks include hidden commits."
   (interactive nil pr-review-mode pr-review-history-mode)
+  (cond
+   ((and (use-region-p) (< (region-beginning) (region-end)) pr-review--history-filter)
+    (let ((end (region-end)) ids)
+      (save-excursion
+        (goto-char (region-beginning))
+        (while (< (point) end)
+          (push (or (tabulated-list-get-id) (user-error "No commit here")) ids)
+          (forward-line 1)))
+      (deactivate-mark)
+      (pr-review--review-commits ids)))
+   ((and (not (use-region-p)) pr-review--marks (> (hash-table-count pr-review--marks) 0))
+    (pr-review--review-commits (hash-table-keys pr-review--marks)))
+   (t (pr-review--inclusive-range))))
+
+(defun pr-review--inclusive-range ()
   (unless tabulated-list-entries (user-error "No commits to select"))
   (let ((selected (and (use-region-p) (< (region-beginning) (region-end))))
         (history (derived-mode-p 'pr-review-history-mode))
@@ -2284,6 +2416,8 @@ With NEW-SIDE, map removed lines to their position in the new file."
           (princ "]c / [c  Next/previous change    C-c C-p  Jump to file\n")
           (princ "TAB  Fold (Evil: za)    C-c TAB  Fold/unfold all (Evil: zA)\n"))
         (princ keys)
+        (when (derived-mode-p 'pr-review-mode 'pr-review-history-mode)
+          (princ "\nm / M  Mark row / all visible    u / U  Unmark row / all\nr  Review region, marks, or range"))
         (when (derived-mode-p 'pr-review-list-mode 'pr-review-mode 'pr-review-diff-mode
                               'pr-review-branch-mode 'pr-review-changes-mode)
           (princ "\ng  Refresh (Evil: gr)"))
@@ -2299,7 +2433,17 @@ With NEW-SIDE, map removed lines to their position in the new file."
     (keymap-set map "?" #'pr-review-help)
     (keymap-set map "\\" #'pr-review-plain-text-mode)))
 
+(dolist (map (list pr-review-mode-map pr-review-history-mode-map))
+  (keymap-set map "m" #'pr-review-mark)
+  (keymap-set map "M" #'pr-review-mark-all)
+  (keymap-set map "u" #'pr-review-unmark)
+  (keymap-set map "U" #'pr-review-unmark-all))
+
 (with-eval-after-load 'evil
+  (dolist (map (list pr-review-mode-map pr-review-history-mode-map pr-review-branch-mode-map))
+    (evil-define-key* '(normal motion) map
+      "m" #'pr-review-mark "M" #'pr-review-mark-all
+      "u" #'pr-review-unmark "U" #'pr-review-unmark-all))
   (dolist (mode pr-review--plain-text-modes)
     (evil-set-initial-state mode 'normal)
     (evil-define-key* '(normal motion) (symbol-value (intern (format "%s-map" mode)))
