@@ -2995,7 +2995,9 @@ With NEW-SIDE t, map removals to the new file; with `old', map additions to the 
                           ((looking-at "\\(?:index \\|similarity index \\|rename to \\|copy to \\|--- \\|[+][+][+] \\)"))))
           (forward-line 1))
         (when (< beg (point))
-          (let ((meta (make-overlay beg (point))))
+          ;; Hide Git metadata from the heading newline through the
+          ;; last metadata character, leaving one visible line for motion.
+          (let ((meta (make-overlay (1- beg) (1- (point)))))
             (overlay-put meta 'evaporate t)
             (overlay-put heading 'metadata meta))))
       (when (re-search-forward "^@@ " end t)
@@ -3042,18 +3044,53 @@ With NEW-SIDE t, map removals to the new file; with `old', map additions to the 
 
 (defvar-local pr-review--count-widths nil)
 
+(defun pr-review--rename-label (old arrow new)
+  "Highlight changed path components between OLD and NEW."
+  (let ((before (split-string old "/")) (after (split-string new "/"))
+        prefix suffix)
+    (while (and before after (equal (car before) (car after)))
+      (push (pop before) prefix)
+      (pop after))
+    (setq before (nreverse before) after (nreverse after))
+    (while (and before after (equal (car before) (car after)))
+      (push (pop before) suffix)
+      (pop after))
+    (setq prefix (nreverse prefix))
+    (cl-flet ((paint (parts face)
+                (string-join
+                 (append prefix (when parts
+                                  (list (propertize (string-join (nreverse parts) "/") 'face face)))
+                         suffix) "/")))
+      (concat (paint before 'pr-review-deletion) arrow (paint after 'pr-review-addition)))))
+
 (defun pr-review--summary-name (heading room)
   "Show the filename first and spend remaining ROOM on nearby parents."
   (let* ((path (overlay-get heading 'path)) (file (file-name-nondirectory path))
          (from (overlay-get heading 'from))
          (arrow (when from (concat " " (pr-review--symbol "→" "->") " ")))
          (rename (when from (concat from arrow path)))
-         (short (when from (concat (file-name-nondirectory from) arrow file)))
+         (old-file (when from (file-name-nondirectory from)))
+         (short (when (and from (not (equal old-file file)))
+                  (concat old-file arrow file)))
          (dir (file-name-directory path))
          (extra (- room (string-width file) 2)))
     (propertize
-     (cond ((and rename (<= (string-width rename) room)) rename)
-           ((and short (<= (string-width short) room)) short)
+     (cond ((and rename (<= (string-width rename) room))
+            (pr-review--rename-label from arrow path))
+           ((and (equal old-file file) (>= (- extra (string-width arrow)) 2))
+            ;; A move needs the directories, not two identical basenames.
+            (let* ((budget (- extra (string-width arrow)))
+                   (old (or (file-name-directory from) "./"))
+                   (new (or dir "./"))
+                   (left (min (string-width old) (max (/ budget 2) (- budget (string-width new))))))
+              (concat file "  "
+                      (pr-review--rename-label
+                       (pr-review--short-path (directory-file-name old) left) arrow
+                       (pr-review--short-path (directory-file-name new) (- budget left))))))
+           ((and short (<= (string-width short) room))
+            (let ((left (+ (string-width old-file) (/ (- room (string-width short)) 2))))
+              (pr-review--rename-label (pr-review--short-path from left) arrow
+                                       (pr-review--short-path path (- room left (string-width arrow))))))
            (t (concat (truncate-string-to-width file room nil nil "…")
                       (when (and dir (> extra 1))
                         (let ((parent (pr-review--short-path (directory-file-name dir) extra)))
@@ -3090,17 +3127,34 @@ With NEW-SIDE t, map removals to the new file; with `old', map additions to the 
       (add-face-text-property 0 (length text) (list (overlay-get heading 'face) 'pr-review-separator) t text)
       text)))
 
+(defun pr-review--fit-summary (heading width folded)
+  "Keep HEADING on one line even when styled glyphs exceed their column widths."
+  (let ((text (pr-review--summary-text heading width folded)))
+    (when (display-graphic-p)
+      ;; Rebuild with less path space rather than clipping counts or checkboxes.
+      (let* ((cell (max 1 (window-font-width)))
+             (limit (* cell (max 1 (- width 2))))
+             excess)
+        (while (and (> width 4)
+                    (> (setq excess (- (string-pixel-width text (current-buffer)) limit)) 0))
+          (setq width (max 4 (- width (ceiling excess cell)))
+                text (pr-review--summary-text heading width folded)))))
+    text))
+
 (defun pr-review--paint-file (heading width)
   (let ((face (if (eq heading pr-review--active-file) 'pr-review-active-file 'pr-review-file-header)))
     (pr-review--row-face heading (unless pr-review-plain-text-mode face))
     (overlay-put heading 'display
                  (unless pr-review-plain-text-mode
-                   (pr-review--summary-text heading width (outline-invisible-p (overlay-end heading)))))))
+                   (pr-review--fit-summary heading width (outline-invisible-p (overlay-end heading)))))))
 
 (defun pr-review--refresh-heading (heading width)
   (let ((folded (outline-invisible-p (overlay-end heading))))
     (when-let* ((meta (overlay-get heading 'metadata)))
-      (overlay-put meta 'display (unless pr-review-plain-text-mode "")))
+      ;; Text properties let Outline overlays take precedence when folded.
+      (with-silent-modifications
+        (put-text-property (overlay-start meta) (overlay-end meta) 'invisible
+                           (unless pr-review-plain-text-mode 'pr-review-metadata))))
     (pr-review--paint-file heading width)
     (when-let* ((next (overlay-get heading 'next)))
       (overlay-put next 'before-string (unless (or folded pr-review-plain-text-mode pr-review-compact-mode) "\n")))
@@ -3259,7 +3313,31 @@ With NEW-SIDE t, map removals to the new file; with `old', map additions to the 
   ;; Diff mode otherwise strips our padded signs on every refontification.
   (setq-local font-lock-extra-managed-props (remq 'display font-lock-extra-managed-props)))
 
+(defconst pr-review--binary-bytes "[\0\x3fff80-\x3fffff]"
+  "NUL or an undecoded Emacs raw byte, not ordinary Unicode.")
+
+(defun pr-review--summarize-binary-hunks ()
+  "Keep Diff from running file modes on binary data Git emitted as text."
+  ;; Do this before indexing headings: replacing hunks shifts file positions.
+  (save-excursion
+    (goto-char (point-min))
+    (let ((inhibit-read-only t) (case-fold-search nil))
+      (while (re-search-forward "^diff --git \\(.+\\)$" nil t)
+        (let ((paths (match-string-no-properties 1))
+              (end (save-excursion
+                     (if (re-search-forward "^\\(?:diff --git \\|commit [[:xdigit:]]\\)" nil t)
+                         (match-beginning 0) (point-max)))))
+          (if (and (re-search-forward "^@@ " end t)
+                   (or (string-match-p "\\.[pP][dD][fF]\\\"?\\'" paths)
+                       (save-excursion
+                         (re-search-forward (concat pr-review--binary-bytes "\\|^[-+ ]%PDF-[0-9]") end t))))
+              (progn
+                (delete-region (line-beginning-position) end)
+                (insert-and-inherit "Binary files " paths " differ\n"))
+            (goto-char end)))))))
+
 (defun pr-review--setup-diff ()
+  (pr-review--summarize-binary-hunks)
   ;; A large patch can have thousands of small hunks below Diff's own limit.
   (setq-local diff-font-lock-syntax 'hunk-only diff-font-lock-prettify nil
               diff-refine (when (or (eq pr-review-auto-refine t)
@@ -3276,6 +3354,7 @@ With NEW-SIDE t, map removals to the new file; with `old', map additions to the 
   (setq buffer-read-only t)
   (outline-minor-mode 1)
   (pr-review--setup-context)
+  (add-to-invisibility-spec 'pr-review-metadata)
   (pr-review--annotate-diff-paths)
   (pr-review--mark-change-starts)
   (cl-loop with total = (length pr-review--summaries)
@@ -3364,7 +3443,9 @@ With NEW-SIDE t, map removals to the new file; with `old', map additions to the 
   (if absent
       ""
     (let ((contents (pr-review--git "cat-file" "blob" (or blob (concat revision ":" file)))))
-      (when (string-search "\0" contents)
+      (when (or (string-match-p pr-review--binary-bytes contents)
+                (string-prefix-p "%PDF-" contents)
+                (equal (downcase (or (file-name-extension file) "")) "pdf"))
         (user-error "Use unified view for binary files"))
       contents)))
 
@@ -3400,6 +3481,9 @@ With NEW-SIDE t, map removals to the new file; with `old', map additions to the 
 
 (defun pr-review--ediff-buffers (file before after)
   "Display BEFORE and AFTER read-only for FILE and restore windows on quit."
+  ;; Working-tree contents can bypass `pr-review--snapshot'.
+  (when (or (string-match-p pr-review--binary-bytes after) (string-prefix-p "%PDF-" after))
+    (user-error "Use unified view for binary files"))
   (let* ((a (generate-new-buffer (format "*PR before: %s*" file)))
         (b (generate-new-buffer (format "*PR after: %s*" file)))
         (header (pr-review--status-header))

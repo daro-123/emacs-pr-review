@@ -2639,7 +2639,7 @@ esac\n" nil "gh" nil 'silent)
         (should (string-search "+2 -1  [1]" (overlay-get heading 'display)))
         (should (string-search "1/2  +2 -1" (pr-review--diff-context t)))
         (should (string-search "lines 1-2" (overlay-get card 'after-string)))
-        (should (equal (overlay-get meta 'display) ""))
+        (should (get-text-property (overlay-start meta) 'invisible))
         (pr-review-toggle-all-folds)
         (should (string-search "2 files  +3 -2" (pr-review--diff-context t)))
         (should-not (overlay-get card 'after-string))
@@ -2648,7 +2648,7 @@ esac\n" nil "gh" nil 'silent)
         (should (overlay-get card 'after-string))
         (pr-review-plain-text-mode 1)
         (should-not (overlay-get heading 'display))
-        (should-not (overlay-get meta 'display))
+        (should-not (get-text-property (overlay-start meta) 'invisible))
         (should (equal patch (buffer-string)))))))
 
 (ert-deftest pr-review-context-prioritizes-complete-status-and-number ()
@@ -2916,6 +2916,88 @@ esac\n" nil "gh" nil 'silent)
         (pr-review-plain-text-mode -1)
         (should-not (get-char-property (point) 'line-prefix))))))
 
+(ert-deftest pr-review-binary-hunks-do-not-reach-font-lock ()
+  (dolist (input `(("a.pdf" "stream") ("a" "%PDF-1.4")
+                   ("a" ,(decode-coding-string (unibyte-string 226 227 207 211) 'utf-8))))
+    (pcase-let ((`(,file ,contents) input))
+      (with-temp-buffer
+        (insert (format "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+%s\n"
+                        file file file contents)
+                "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-old\n+こんにちは\n")
+        (pr-review-diff-mode)
+        (should (equal (overlay-get (car pr-review--summaries) 'description) "Binary (added)"))
+        (should (= pr-review--total-added 1))
+        (goto-char (cdr (cadr pr-review--diff-files)))
+        (should (looking-at "diff --git a/b"))
+        (should (search-forward "こんにちは" nil t)))
+      (cl-letf (((symbol-function 'pr-review--git) (lambda (&rest _) contents)))
+        (should-error (pr-review--snapshot "HEAD" file nil) :type 'user-error)))))
+
+(ert-deftest pr-review-line-motion-skips-binary-metadata ()
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert "diff --git a/a.pdf b/a.pdf\nnew file mode 100644\nindex 000..abc\n--- /dev/null\n+++ b/a.pdf\n@@ -0,0 +1 @@\n+%PDF-1.4\n"
+              "diff --git a/b b/b\n@@ -1 +1 @@\n-old\n+new\n")
+      (pr-review-diff-mode)
+      (goto-char (point-min))
+      (line-move 1)
+      (should (looking-at "diff --git a/b"))
+      (line-move -1)
+      (should (= (point) (point-min)))
+      (pr-review-plain-text-mode 1)
+      (line-move 1)
+      (should (looking-at "new file mode")))))
+
+(ert-deftest pr-review-folded-headings-fit-wide-glyphs ()
+  (with-temp-buffer
+    (insert "diff --git a/old/file.ts b/new/file.ts\nrename from old/file.ts\nrename to new/file.ts\n"
+            "diff --git a/file b/file\n@@ -1 +1 @@\n-old\n+new\n")
+    (pr-review-diff-mode)
+    (setq pr-review--whole-diff t)
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+              ((symbol-function 'window-font-width) (lambda (&rest _) 8))
+              ((symbol-function 'string-pixel-width)
+               (lambda (text &rest _) (+ 24 (* 8 (string-width text))))))
+      (dolist (heading pr-review--summaries)
+        (let ((text (pr-review--fit-summary heading 40 t)))
+          (should (<= (string-pixel-width text) (* 38 8)))
+          (should (string-suffix-p "[ ]" text)))))))
+
+(ert-deftest pr-review-narrow-move-shows-both-directories ()
+  (with-temp-buffer
+    (insert "diff --git a/long/shared/old/Widget.ts b/long/shared/new/Widget.ts\n"
+            "similarity index 100%\nrename from long/shared/old/Widget.ts\nrename to long/shared/new/Widget.ts\n")
+    (pr-review-diff-mode)
+    (dolist (width '(30 100))
+      (let ((name (pr-review--summary-name (car pr-review--summaries) width)))
+        (should (eq (get-text-property (string-search "old" name) 'face name) 'pr-review-deletion))
+        (should (eq (get-text-property (string-search "new" name) 'face name) 'pr-review-addition))
+        (should-not (get-text-property (string-search "Widget.ts" name) 'face name))
+        (should (<= (string-width name) width))))))
+
+(ert-deftest pr-review-line-motion-skips-git-metadata ()
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n"
+              "diff --git a/b b/c\nsimilarity index 100%\ncopy from b\ncopy to c\n"
+              "diff --git a/d b/d\nold mode 100644\nnew mode 100755\n"
+              "diff --git a/e b/e\nnew file mode 100644\nindex 000..abc\n"
+              "diff --git a/f b/f\ndeleted file mode 100644\nindex abc..000\n"
+              "diff --git a/g b/g\nindex abc..def\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n")
+      (pr-review-diff-mode)
+      (goto-char (point-min))
+      (let ((files (mapcar #'cdr pr-review--diff-files)))
+        (should (= 6 (length files)))
+        (dolist (pos files)
+          (should (= (point) pos))
+          (line-move 1))
+        (should (looking-at "@@ "))
+        (dolist (pos (reverse files))
+          (line-move -1)
+          (should (= (point) pos)))))))
+
 (ert-deftest pr-review-file-summary-handles-extended-metadata ()
   (with-temp-buffer
     (insert "diff --git a/a b/a\nnew file mode 100644\nindex 000..abc\n--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+new\n"
@@ -2928,12 +3010,12 @@ esac\n" nil "gh" nil 'silent)
       (cl-loop for heading in pr-review--summaries
                for pattern in '("\\[A] a .*\\+1$" "\\[D] d .*-1$" "\\[R] before .* after" "\\[B] image .*Binary" "\\[M] run .*100644 .* 100755")
                do (should (string-match-p pattern (overlay-get heading 'display)))
-               do (should (equal "" (overlay-get (overlay-get heading 'metadata) 'display))))
+               do (should (get-text-property (overlay-end heading) 'invisible)))
       (goto-char (point-max)) (forward-line -1)
       (should-not (get-char-property (point) 'display))
       (pr-review-plain-text-mode 1)
       (dolist (heading pr-review--summaries)
-        (should-not (overlay-get (overlay-get heading 'metadata) 'display)))
+        (should-not (get-text-property (overlay-end heading) 'invisible)))
       (should (equal patch (buffer-string))))))
 
 (ert-deftest pr-review-staged-header-retains-label-before-directories ()
