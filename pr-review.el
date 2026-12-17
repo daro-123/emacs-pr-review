@@ -1386,32 +1386,83 @@ In a PR review, keep the commit snapshots and inline drafts intact."
      (lambda (body)
        (pr-review--list-open-async (alist-get 'url (json-parse-string body :object-type 'alist)))))))
 
+(defvar-local pr-review--blame-source nil
+  "Snapshot (PATH . REVISION); empty revision means index contents.")
+
+(defun pr-review--blame (line-only callback)
+  "Blame the current file or snapshot, passing output to CALLBACK.
+With LINE-ONLY, request porcelain output for the current line."
+  (unless (or pr-review--blame-source buffer-file-name)
+    (user-error "Visit a reviewed file or a local Git file first"))
+  (let* ((default-directory (if pr-review--blame-source default-directory
+                              (file-name-directory buffer-file-name)))
+         (default-directory (pr-review--root))
+         (path (or (car pr-review--blame-source) (file-relative-name buffer-file-name)))
+         (revision (cdr pr-review--blame-source))
+         (input (if revision (string-empty-p revision)
+                  (or (buffer-modified-p) (not (verify-visited-file-modtime (current-buffer)))))))
+    (when (and pr-review--blame-source (not revision))
+      (user-error "No commit history for this snapshot"))
+    (save-restriction
+      (widen)
+      (when (and line-only (= (line-beginning-position) (point-max)))
+        (user-error "No file line at point"))
+      (pr-review--list-cancel-open)
+      (pr-review--background
+       "Loading line history…"
+       (append '("git" "blame")
+               (when line-only (list "--porcelain" "-L" (format "%d,+1" (line-number-at-pos))))
+               (cond (input '("--contents" "-")) (revision (list revision)))
+               (list "--" path))
+       callback input))))
+
+(declare-function magit-blame-addition "magit-blame" (args))
+
+;;;###autoload
+(defun pr-review-blame ()
+  "Show inline Magit blame when available, otherwise use Git output."
+  (interactive)
+  (let ((revision (cdr pr-review--blame-source)))
+    ;; Magit blames disk for the index, which can differ from our snapshot.
+    (if (and (if pr-review--blame-source (and revision (not (string-empty-p revision)))
+               (and buffer-file-name (not (buffer-modified-p))
+                    (verify-visited-file-modtime (current-buffer))))
+             (require 'magit-blame nil t))
+        (progn
+          (when revision
+            (setq-local magit-buffer-file-name (expand-file-name (concat "./" (car pr-review--blame-source)))
+                        magit-buffer-revision revision))
+          (call-interactively #'magit-blame-addition))
+      (pr-review--plain-blame))))
+
+(defun pr-review--plain-blame ()
+  "Display Git blame output at the corresponding source line."
+  (let ((line (line-number-at-pos nil t)) (name (buffer-name)))
+    (pr-review--blame
+     nil (lambda (output)
+           (pop-to-buffer (get-buffer-create (format "*Blame: %s*" name)))
+           (let ((inhibit-read-only t))
+             (erase-buffer)
+             (insert output))
+           (special-mode)
+           (setq truncate-lines t)
+           (goto-char (point-min))
+           (forward-line (1- line))))))
+
 ;;;###autoload
 (defun pr-review-at-point ()
   "Open the GitHub PR associated with the commit that last changed this line.
 Uncommitted lines have no PR.  Prompt if GitHub reports multiple PRs."
   (interactive)
-  (unless buffer-file-name (user-error "Visit a file in a local Git clone first"))
-  (let* ((default-directory (file-name-directory buffer-file-name))
-         (default-directory (pr-review--root))
-         (path (file-relative-name buffer-file-name))
-         (input (or (buffer-modified-p) (not (verify-visited-file-modtime (current-buffer))))))
-    (save-restriction
-      (widen)
-      (when (= (line-beginning-position) (point-max)) (user-error "No file line at point"))
-      (pr-review--list-cancel-open)
-      (pr-review--background
-       "Loading line history…"
-       (append '("git" "blame" "--porcelain") (when input '("--contents" "-"))
-               (list "-L" (format "%d,+1" (line-number-at-pos)) "--" path))
-       (lambda (blame)
-         (unless (string-match "\\`\\([[:xdigit:]]+\\) " blame)
-           (user-error "Git did not identify a commit for this line"))
-         (let ((commit (match-string 1 blame)))
-           (when (string-match-p "\\`0+\\'" commit)
-             (user-error "This line has uncommitted changes"))
-           (pr-review--pr-for-commit commit #'pr-review--list-open-async)))
-       input))))
+  (pr-review--blame
+   t
+   (lambda (blame)
+     (unless (string-match "\\`\\([[:xdigit:]]+\\) " blame)
+       (user-error "Git did not identify a commit for this line"))
+     (let ((commit (match-string 1 blame)))
+       (when (string-match-p "\\`0+\\'" commit)
+         (user-error "This line has uncommitted changes"))
+       (pr-review--pr-for-commit commit #'pr-review--list-open-async)))))
 
 (defun pr-review--pr-for-commit (commit callback)
   "Pass the PR URL for COMMIT to CALLBACK, prompting for multiple PRs."
@@ -2229,18 +2280,26 @@ Jump to the line when possible.  GitHub ranges open at the file header."
   (let ((path (or (pr-review--diff-path-at-point) (user-error "Move to a changed file"))))
     (pr-review--visit-local-change path (unless working-tree (pr-review--change-revision)))))
 
+(defalias 'pr-review-visit-after-file #'pr-review-visit-file)
+
 (defun pr-review-visit-before-file ()
   "Visit the read-only preimage of the current file at its old-side line."
   (interactive nil pr-review-diff-mode pr-review-history-diff-mode pr-review-local-diff-mode)
   (let* ((path (or (pr-review--diff-path-at-point) (user-error "Move to a changed file")))
          (state (get-text-property (point) 'pr-review-state))
          (heading (get-text-property (point) 'pr-review-summary))
+         (from (overlay-get heading 'from))
          (blob (overlay-get heading 'before)))
+    (when from (setq path (if (string-prefix-p "\"" from) (read from) from)))
     (when (or (eq state 'untracked) (and blob (string-match-p "\\`0+\\'" blob)))
       (user-error "No previous version of %s (new file)" path))
     ;; Pure renames and mode-only changes have no index line: content is identical.
     (pr-review--visit-local-change
-     path (or blob (pcase state ('unstaged "") ('staged "HEAD") (_ (pr-review--change-revision))))
+     path (cond ((eq state 'unstaged) "") ((eq state 'staged) "HEAD")
+                ((car pr-review--diff-range))
+                ((eq pr-review--selected-diff 'stacked) (concat (pr-review--change-revision) "^1"))
+                (pr-review--diff-commit (concat pr-review--diff-commit "^1"))
+                (pr-review--base) (blob) (t (pr-review--change-revision)))
      t blob)))
 
 (defun pr-review-visit-working-file ()
@@ -2256,15 +2315,29 @@ Jump to the line when possible.  GitHub ranges open at the file header."
                 (when (looking-at-p "@@ ") (forward-line 1))
                 (nth 2 (pr-review--line-anchor (if before 'old t))))))
     (if revision
-        (let* ((contents (pr-review--snapshot revision path nil blob))
+        (let* ((source (cons path (unless (or (equal revision blob)
+                                               (stringp pr-review--selected-diff))
+                                   revision)))
+               (contents (pr-review--snapshot revision path nil blob))
                (label (if (string-empty-p revision) "index" (truncate-string-to-width revision 12)))
                (buffer (generate-new-buffer (format "*PR %s%s: %s*" (if before "before " "") label path))))
           (with-current-buffer buffer
             (insert contents)
-            (let ((buffer-file-name file) (enable-local-variables nil)) (set-auto-mode))
+            (let ((buffer-file-name file) (enable-local-variables nil))
+              (condition-case err
+                  (set-auto-mode)
+                (error
+                 (fundamental-mode)
+                 (message "Opening %s as plain text: %s" path (error-message-string err)))))
             (goto-char (point-min))
             (set-buffer-modified-p nil)
-            (view-mode 1))
+            (setq pr-review--blame-source source)
+            (use-local-map (copy-keymap (or (current-local-map) (make-sparse-keymap))))
+            (local-set-key (kbd "C-c b") #'pr-review-blame)
+            (local-set-key (kbd "q") #'quit-window)
+            (when (fboundp 'evil-local-set-key)
+              (evil-local-set-key 'normal "q" #'quit-window))
+            (let ((view-read-only nil)) (read-only-mode 1)))
           (pop-to-buffer buffer))
       (unless (file-regular-p file)
         (user-error "No working-tree file to visit: %s" path))

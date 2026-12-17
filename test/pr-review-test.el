@@ -2332,6 +2332,73 @@ esac\n" nil "gh" nil 'silent)
         (should (eq (key-binding (kbd "<return>")) #'pr-review-visit-file))
         (should (eq (key-binding (kbd "S-<return>")) #'pr-review-visit-working-file))))))
 
+(ert-deftest pr-review-visit-with-broken-major-mode ()
+  (pr-review-test--with-history
+    (save-window-excursion
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'set-auto-mode)
+                   (lambda (&rest _) (signal 'void-variable '(flymake-allowed-file-name-masks)))))
+          (pr-review--visit-local-change "file.txt" first))
+        (unwind-protect
+            (progn
+              (should (eq major-mode 'fundamental-mode))
+              (should buffer-read-only)
+              (should (equal (buffer-string) "original\nfirst\n"))
+              (should (equal pr-review--blame-source (cons "file.txt" first))))
+          (kill-buffer))))))
+
+(ert-deftest pr-review-magit-inline-blame ()
+  (skip-unless (require 'magit-blame nil t))
+  (pr-review-test--with-history
+    (save-window-excursion
+      (with-temp-buffer
+        (insert (pr-review--git "diff" fork first))
+        (pr-review-diff-mode)
+        (setq pr-review--diff-range (cons fork first))
+        (goto-char (point-min))
+        (search-forward "+first")
+        (pr-review-visit-file)
+        (unwind-protect
+            (progn
+              (pr-review-blame)
+              (should (bound-and-true-p magit-blame-mode))
+              (should (equal (seq-take (process-get magit-blame-process 'arguments) 2)
+                             (list first "file.txt"))))
+          (kill-buffer))))))
+
+(ert-deftest pr-review-blame-reviewed-sides ()
+  (pr-review-test--with-history
+    (save-window-excursion
+      (with-temp-buffer
+        (insert (pr-review--git "diff" fork first))
+        (pr-review-diff-mode)
+        (setq pr-review--diff-range (cons fork first))
+        (goto-char (point-min))
+        (search-forward "+first")
+        (dolist (before '(nil t))
+          (save-current-buffer
+            (if before (pr-review-visit-before-file) (pr-review-visit-after-file))
+            (unwind-protect
+                (let (result)
+                  (should buffer-read-only)
+                  (should-not (bound-and-true-p view-mode))
+                  (should (eq (key-binding "q") #'quit-window))
+                  (should (eq (key-binding (kbd "C-c b")) #'pr-review-blame))
+                  (when before (goto-char (point-min)))
+                  (pr-review--blame t (lambda (output) (setq result output)))
+                  (pr-review-test--wait (current-buffer))
+                  (should (string-prefix-p (if before fork first) result))
+                  (unless before
+                    (let ((source (current-buffer))
+                          (name (format "*Blame: %s*" (buffer-name))))
+                      (pr-review--plain-blame)
+                      (pr-review-test--wait source)
+                      (with-current-buffer name
+                        (should (= 2 (line-number-at-pos)))
+                        (should (looking-at-p (substring first 0 7)))
+                        (kill-buffer)))))
+              (kill-buffer))))))))
+
 (ert-deftest pr-review-visit-reviewed-and-working-files ()
   (pr-review-test--with-history
     (write-region "original\nstaged\n" nil "file.txt")
