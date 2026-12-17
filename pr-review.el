@@ -56,11 +56,11 @@ Use `diff-refine-hunk' on demand regardless of these limits."
 
 (defface pr-review-hunk '((t :inherit diff-hunk-header :extend t))
   "Hunk ranges and function context." :group 'pr-review)
-(defface pr-review-active-hunk '((t :inherit highlight :extend t :weight bold))
+(defface pr-review-active-hunk '((t :inherit (hl-line pr-review-hunk) :extend t :weight bold))
   "Current hunk." :group 'pr-review)
 (defface pr-review-file-header '((t :inherit diff-file-header :extend t :weight bold))
   "File summary." :group 'pr-review)
-(defface pr-review-active-file '((t :inherit highlight :extend t :weight bold))
+(defface pr-review-active-file '((t :inherit (hl-line pr-review-file-header) :extend t :weight bold))
   "Current file summary." :group 'pr-review)
 (defface pr-review-plus '((t :inherit diff-indicator-added :weight bold))
   "Added line gutter." :group 'pr-review)
@@ -101,7 +101,7 @@ Use `diff-refine-hunk' on demand regardless of these limits."
 
 (defface pr-review-header '((t :inherit bold))
   "Review context title." :group 'pr-review)
-(defface pr-review-header-meta '((t :inherit shadow))
+(defface pr-review-header-meta '((t :inherit font-lock-constant-face))
   "Review context details." :group 'pr-review)
 (defface pr-review-number '((t :inherit link :underline nil))
   "Face for number text in reviews." :group 'pr-review)
@@ -137,7 +137,7 @@ Use `diff-refine-hunk' on demand regardless of these limits."
   "Face for comment text in reviews." :group 'pr-review)
 
 (defface pr-review-current-row '((t :inherit hl-line :extend t))
-  "Current list row." :group 'pr-review)
+  "Current list or diff row." :group 'pr-review)
 (defface pr-review-marked '((t :inherit secondary-selection :extend t))
   "Marked commit row." :group 'pr-review)
 (defface pr-review-mark-indicator '((t :inherit success :weight bold))
@@ -1012,9 +1012,7 @@ FORCE also updates header spacing when only the font metrics changed."
 
 (defun pr-review--setup-table ()
   (pr-review--setup-context)
-  (setq-local hl-line-face 'pr-review-current-row)
   (setq tabulated-list-padding 2)
-  (hl-line-mode 1)
   (if (derived-mode-p 'pr-review-changes-mode)
       (pr-review--init-table-layout)
     (setq tabulated-list-printer #'pr-review--print-table-row)
@@ -1948,7 +1946,9 @@ without following it across renames.  Press RET to see a commit's patch."
            (bar (concat (propertize (make-string filled (aref (pr-review--symbol "█" "#") 0)) 'face 'pr-review-progress)
                         (make-string (- 8 filled) (aref (pr-review--symbol "░" "-") 0))))
            (full (format "%s %s %d%%" count bar percent)))
-      (if (and width (> (string-width full) width)) count full))))
+      (let ((label (if (and width (> (string-width full) width)) count full)))
+        (add-face-text-property 0 (length label) 'font-lock-constant-face t label)
+        label))))
 
 (defun pr-review--progress-format (&optional width)
   "Escape the percentage for tab, header and mode line display."
@@ -2043,6 +2043,8 @@ without following it across renames.  Press RET to see a commit's patch."
       (concat (when (> (pr-review--columns nil 'mode-line) 72) (concat " " hints "  ")) " ? Help  "))))
 
 (defun pr-review--setup-context ()
+  (setq-local hl-line-face 'pr-review-current-row)
+  (hl-line-mode 1)
   (add-hook 'text-scale-mode-hook #'pr-review--reflow nil t)
   (add-hook 'window-configuration-change-hook #'pr-review--reflow nil t)
   ;; Leave existing tab bars and custom mode lines intact.
